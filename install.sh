@@ -123,4 +123,4 @@ printf 'Next steps:\n'
 printf '  1. Install mandatory secret scanner: brew install gitleaks (or see https://github.com/gitleaks/gitleaks)\n'
 printf '  2. Check readiness:                  %s doctor\n' "${BIN_NAME}"
 printf '  3. Download offline PII weights (nekomimi-llc/egemma-pii-secrets) to:\n'
-printf '     ~/.cache/trace-collective/egemma-pii-secrets (or set TRACE_COLLECTOR_MODEL_DIR)\n'
+printf '     ~/.cache/trace-collective/egemma-pii-secrets (or set TC_MODEL_DIR)\n'
