@@ -30,13 +30,13 @@ pub fn get_explain(topic: ExplainTopic) -> ExplainDoc {
         ExplainTopic::Overview => ExplainDoc {
             topic,
             title: "Trace Collector — Overview",
-            summary: "API/CLI-first, offline-first public trace donation pipeline. Single binary with native eg2cpu INT8-G64 PII/secret redaction and mandatory Gitleaks gating.",
+            summary: "Offline-first CLI for coding-agent trace privacy redaction, masked review, ATIF v2.0 export, and direct Hugging Face sharing.",
             points: vec![
                 "1. Folder-scoped allow_roots: discovery and preparation only touch sessions explicitly inside --allow-root <dir>.",
                 "2. Retroactive & local-first: no background hooks, no always-on daemon, no automatic uploads.",
-                "3. Offline redaction: runs in-process eg2cpu INT8-G64 (nekomimi-llc/egemma-pii-secrets) + deterministic rules + mandatory fail-closed Gitleaks.",
-                "4. One shared flow, independent targets: emits BagIt-inspired envelope-v1 (.tc.tar.zst) and optional ATIF v2.0 (.atif.jsonl).",
-                "5. Start with `trace-collector doctor --json`, then `discover --allow-root <dir> --json`, then `prepare`, `review`, and `submit`.",
+                "3. Offline redaction: runs in-process eg2cpu INT8-G64 (nekomimi-llc/egemma-pii-secrets) + deterministic rules + mandatory fail-closed Gitleaks (+ optional TruffleHog).",
+                "4. Works 100% locally today: emits BagIt-inspired envelope-v1 (.tc.tar.zst), ATIF v2.0 (.atif.jsonl), masked review TUI, and direct Hugging Face upload (--target hf).",
+                "5. Start with `trace-collector doctor --json`, then `discover --allow-root <dir> --json`, then `prepare --atif`, `review`, and `submit --target hf`.",
             ],
         },
         ExplainTopic::Safety => ExplainDoc {
@@ -54,11 +54,12 @@ pub fn get_explain(topic: ExplainTopic) -> ExplainDoc {
         ExplainTopic::Targets => ExplainDoc {
             topic,
             title: "Output Formats & Delivery Targets",
-            summary: "Native-primary archival packaging with replaceable portable derivatives.",
+            summary: "Native-primary archival packaging, ATIF v2.0 export, and direct Hugging Face sharing (hosted Trace Collective archive coming soon).",
             points: vec![
-                "Trace Collective (envelope-v1): BagIt-inspired deterministic tar compressed with zstd -3 --long=27, containing envelope.json, manifest-sha256.txt, and data/m001-primary.jsonl.",
+                "envelope-v1 (.tc.tar.zst): BagIt-inspired deterministic tar compressed with zstd -3 --long=27, containing envelope.json, manifest-sha256.txt, and data/m001-primary.jsonl.",
                 "ATIF v2.0 (--atif): optional replaceable .atif.jsonl derivative with colocated actions and first-class modified_fields redaction metadata.",
-                "Hugging Face (Buckets & Datasets): independent destination (`submit --target hf|both`) using the same cleared bytes, private by default; choosing TC never implies HF and vice versa.",
+                "Hugging Face (live today — default `--target hf`): direct upload to Storage Buckets (`hf://buckets/...`) or Datasets (`hf://datasets/...`), private by default with explicit consent flags.",
+                "Hosted Trace Collective archive (coming soon): `--target tc` / `--target both` is feature-flagged behind `--experimental-tc-server` (or `TC_ENABLE_HOSTED_TARGET=1`) for local/staging testing.",
                 "Public vs. private separation: local review state, pipeline manifests, and source paths never enter envelope-v1 or Hugging Face payloads.",
             ],
         },

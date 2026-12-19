@@ -147,15 +147,19 @@ pub enum Command {
         json: bool,
     },
 
-    /// Deliver a frozen envelope-v1 (.tc.tar.zst) to Trace Collective, Hugging Face, or both.
+    /// Deliver a frozen envelope-v1 (.tc.tar.zst) to Hugging Face (or an experimental Trace Collective server).
     Submit {
         /// Path to the frozen `.tc.tar.zst` envelope-v1 archive.
         #[arg(long)]
         envelope: PathBuf,
 
-        /// Independent destination(s): `tc`, `hf`, or `both` (repeatable).
-        #[arg(long = "target", value_enum, default_values_t = vec![TargetSelection::Tc])]
+        /// Destination(s): `hf` (default, live today), or `tc` / `both` (requires `--experimental-tc-server`).
+        #[arg(long = "target", value_enum, default_values_t = vec![TargetSelection::Hf])]
         targets: Vec<TargetSelection>,
+
+        /// Opt in to targeting a local or staging Trace Collective server (`--target tc` / `both`; hosted archive coming soon).
+        #[arg(long, env = "TC_ENABLE_HOSTED_TARGET")]
+        experimental_tc_server: bool,
 
         /// Validate envelope + mandatory Gitleaks and print exact outgoing summary without uploading or reading credentials.
         #[arg(long)]

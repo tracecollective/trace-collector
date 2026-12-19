@@ -838,9 +838,33 @@ fn private_token_file_rejects_world_readable_permissions_and_cli_dry_run_works()
         assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
     }
 
-    // Verify CLI binary `submit --dry-run --json` end-to-end without credentials.
+    // Verify CLI binary `submit --target tc` without `--experimental-tc-server` fails cleanly with coming-soon message.
     let env = build_synthetic_envelope(dir.path(), 2);
     let bin = env!("CARGO_BIN_EXE_trace-collector");
+    let gated = std::process::Command::new(bin)
+        .args([
+            "submit",
+            "--envelope",
+            env.archive_path.to_str().expect("path"),
+            "--target",
+            "tc",
+            "--dry-run",
+        ])
+        .env_remove("TC_ENABLE_HOSTED_TARGET")
+        .output()
+        .expect("run gated submit");
+    assert_eq!(gated.status.code(), Some(1));
+    let gated_stderr = String::from_utf8_lossy(&gated.stderr);
+    assert!(
+        gated_stderr.contains("not live yet"),
+        "expected coming-soon message, got: {gated_stderr}"
+    );
+    assert!(
+        gated_stderr.contains("--experimental-tc-server"),
+        "expected opt-in flag hint, got: {gated_stderr}"
+    );
+
+    // Verify CLI binary `submit --dry-run --json` end-to-end without credentials when opting into experimental TC server.
     let out = std::process::Command::new(bin)
         .args([
             "submit",
@@ -848,6 +872,7 @@ fn private_token_file_rejects_world_readable_permissions_and_cli_dry_run_works()
             env.archive_path.to_str().expect("path"),
             "--target",
             "both",
+            "--experimental-tc-server",
             "--hf-target",
             "hf://buckets/alice/traces",
             "--dry-run",

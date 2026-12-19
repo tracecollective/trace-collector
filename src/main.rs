@@ -246,6 +246,7 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
         Command::Submit {
             envelope,
             targets,
+            experimental_tc_server,
             dry_run,
             credential_profile,
             workspace,
@@ -266,6 +267,13 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             json,
         } => {
             let (run_tc, run_hf) = TargetSelection::resolve(&targets);
+            if run_tc && !experimental_tc_server {
+                return Err(CollectorError::InvalidInput {
+                    message: "The hosted Trace Collective archive is not live yet (coming soon)."
+                        .to_owned(),
+                    hint: "Use `--target hf` to share to Hugging Face or `prepare --atif` for ATIF v2.0 export today; pass `--experimental-tc-server` (or set `TC_ENABLE_HOSTED_TARGET=1`) to test against a local or staging server.".to_owned(),
+                });
+            }
             let mode = if dry_run {
                 SubmitMode::DryRun
             } else {

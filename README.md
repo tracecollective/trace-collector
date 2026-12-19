@@ -1,6 +1,8 @@
 # Trace Collector
 
-Offline-first, single-binary CLI for safely preparing, redacting, reviewing, and donating coding-agent traces to **Trace Collective**, **Hugging Face**, or both.
+Offline-first, single-binary CLI for safely redacting, reviewing, exporting (**ATIF v2.0** & **`envelope-v1`**), and sharing coding-agent traces directly to **Hugging Face** (Storage Buckets & Datasets).
+
+*(The hosted Trace Collective public archive is coming soon — `--target tc` is currently feature-flagged behind `--experimental-tc-server` for local/staging testing.)*
 
 ## Install
 
@@ -38,18 +40,22 @@ trace-collector explain overview
 # 3. Discover sessions strictly inside an allowed project root
 trace-collector discover --allow-root /path/to/project --json
 
-# 4. Prepare, redact, verify with mandatory Gitleaks, and package envelope-v1 + ATIF v2.0
+# 4. Prepare, redact offline, verify with mandatory Gitleaks, and export envelope-v1 + ATIF v2.0
 trace-collector prepare \
   --source /path/to/session.jsonl \
   --allow-root /path/to/project \
   --out ./prepared \
   --atif --json
 
-# 5. Review masked-by-default before donating
+# 5. Review masked-by-default before sharing
 trace-collector review ./prepared
 
-# 6. Dry-run delivery check (validates archive + Gitleaks without reading credentials)
-trace-collector submit --envelope ./prepared/<id>.tc.tar.zst --target tc --dry-run --json
+# 6. Dry-run Hugging Face delivery (validates archive + Gitleaks without reading credentials)
+trace-collector submit \
+  --envelope ./prepared/<id>.tc.tar.zst \
+  --target hf \
+  --hf-target hf://buckets/<owner>/<bucket> \
+  --dry-run --json
 ```
 
 ### Prerequisites (`gitleaks` & Offline PII Weights)
@@ -57,14 +63,15 @@ trace-collector submit --envelope ./prepared/<id>.tc.tar.zst --target tc --dry-r
 - **Gitleaks (mandatory):** Installed automatically via Homebrew, or install via `brew install gitleaks` / [github.com/gitleaks/gitleaks](https://github.com/gitleaks/gitleaks). There is no `--skip-gitleaks` flag.
 - **Offline PII/secret weights:** Place `nekomimi-llc/egemma-pii-secrets` (`model.safetensors`, `head.safetensors`, `config.json`, and `tokenizer.eg2tok` / `tokenizer.json`) in `~/.cache/trace-collective/egemma-pii-secrets`, or set `TRACE_COLLECTOR_MODEL_DIR` / pass `--model-dir`.
 
-## Key Capabilities
+## What Works 100% Today
 
 - **Folder-scoped discovery & provenance:** Strictly enforces `--allow-root` and `.gitignore`/`.tcignore` (best-effort provenance via `ignore`) across Claude Code, Codex, Pi, Hermes SQLite, and Antigravity sessions.
 - **Offline CPU redaction (`eg2cpu` INT8-G64):** Native in-process `nekomimi-llc/egemma-pii-secrets` inference with memory-mapped `FastTokenizer` (`tokenizer.eg2tok`) + linear-time deterministic rules (including recursive Base64 inner scanning and nested JSON-in-string redaction).
 - **Mandatory fail-closed Gitleaks (+ optional `standard` TruffleHog):** Scans final uncompressed outbound bytes (`data/*`, `envelope.json`, `manifest-sha256.txt`, `.atif.jsonl`) with `--ignore-gitleaks-allow` and scrubbed `GITLEAKS_CONFIG*` env vars. Failed or blocked runs delete all temporary artifacts.
-- **Native-primary `envelope-v1` + ATIF v2.0:** Emits deterministic BagIt-inspired `.tc.tar.zst` (`zstd -3 --long=27`) and optional ATIF v2.0 `.atif.jsonl` with per-step `modified_fields`.
-- **Independent multi-target delivery:** Deliver prepared envelopes independently to Trace Collective (two-tier streaming & presigned R2 multipart upload) and/or Hugging Face (Buckets & Datasets, `private` default, explicit consent flags, zero private receipt leakage).
+- **Native-primary `envelope-v1` + ATIF v2.0 export:** Emits deterministic BagIt-inspired `.tc.tar.zst` (`zstd -3 --long=27`) and optional ATIF v2.0 `.atif.jsonl` with per-step `modified_fields`.
+- **Direct Hugging Face sharing (`--target hf`):** Upload cleared traces directly to Hugging Face Storage Buckets (`hf://buckets/...`) or Datasets (`hf://datasets/...`), `private` by default with explicit consent flags and zero private receipt leakage.
 - **Incremental workspace & masked review TUI:** `workspace list|grep|reject` (searches prepared bytes only) and recall-first, masked-by-default `ratatui` `review` TUI.
+- **Hosted Trace Collective archive (coming soon):** `--target tc` / `--target both` is feature-flagged behind `--experimental-tc-server` (or `TC_ENABLE_HOSTED_TARGET=1`) for local/staging server testing.
 
 ## License
 
