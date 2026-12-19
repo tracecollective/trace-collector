@@ -8,6 +8,7 @@ license = "MIT"
 repository = "https://github.com/tracecollective/trace-collector"
 homepage = "https://tracecollective.org"
 readme = "README.md"
+publish = false
 
 [lib]
 name = "trace_collector"

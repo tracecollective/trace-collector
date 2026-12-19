@@ -18,18 +18,21 @@ jobs:
           fetch-depth: 0
 
       - name: Install Gitleaks
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Install gitleaks binary for hygiene script
         run: |
           curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
             | tar -xz -C /usr/local/bin gitleaks
           gitleaks version
 
-      - name: Run public hygiene & Gitleaks gate
+      - name: Run mandatory Gitleaks git history scan
+        run: |
+          env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
+            gitleaks git --no-banner --no-color --ignore-gitleaks-allow --redact=100
+
+      - name: Run public hygiene & Gitleaks dir gate
         run: ./scripts/check-public-hygiene.sh
+
+      - name: Validate installer syntax
+        run: sh -n install.sh
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -39,8 +42,8 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
-      - name: Clippy (all targets, deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (workspace, all targets, deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run test suite
-        run: cargo test
+        run: cargo test --workspace

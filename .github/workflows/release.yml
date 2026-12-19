@@ -1,0 +1,170 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0); defaults to Cargo.toml version"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+          - target: x86_64-apple-darwin
+            os: macos-14
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            VER="$(awk -F '"' '/^version =/{print $2; exit}' Cargo.toml)"
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin trace-collector
+
+      - name: Package tarball
+        shell: bash
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          TARGET="${{ matrix.target }}"
+          ARCHIVE="trace-collector-${TAG}-${TARGET}.tar.gz"
+          STAGE="dist/trace-collector-${TAG}-${TARGET}"
+          mkdir -p "${STAGE}"
+          cp "target/${TARGET}/release/trace-collector" "${STAGE}/trace-collector"
+          chmod +x "${STAGE}/trace-collector"
+          cp LICENSE README.md "${STAGE}/"
+          tar -czf "dist/${ARCHIVE}" -C "${STAGE}" trace-collector LICENSE README.md
+          ls -lh "dist/${ARCHIVE}"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    name: Publish GitHub Release & Homebrew Tap
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            VER="$(awk -F '"' '/^version =/{print $2; exit}' Cargo.toml)"
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum trace-collector-*.tar.gz | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cp ../install.sh ./install.sh
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/trace-collector-*.tar.gz dist/SHA256SUMS.txt dist/install.sh --clobber
+          else
+            gh release create "${TAG}" \
+              dist/trace-collector-*.tar.gz dist/SHA256SUMS.txt dist/install.sh \
+              --title "Trace Collector ${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Update tracecollective/homebrew-tap (optional if HOMEBREW_TAP_TOKEN is set)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "${HOMEBREW_TAP_TOKEN}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not set; skipping automatic Homebrew tap update."
+            exit 0
+          fi
+
+          TAG="${{ steps.tag.outputs.tag }}"
+          VER="${{ steps.tag.outputs.version }}"
+          sha_for() {
+            awk -v f="trace-collector-${TAG}-$1.tar.gz" '$2 == f { print $1 }' dist/SHA256SUMS.txt
+          }
+
+          SHA_MAC_ARM="$(sha_for aarch64-apple-darwin)"
+          SHA_MAC_X64="$(sha_for x86_64-apple-darwin)"
+          SHA_LIN_ARM="$(sha_for aarch64-unknown-linux-gnu)"
+          SHA_LIN_X64="$(sha_for x86_64-unknown-linux-gnu)"
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/tracecollective/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          sed \
+            -e "s/__VERSION__/${VER}/g" \
+            -e "s/__TAG__/${TAG}/g" \
+            -e "s/__SHA256_AARCH64_APPLE_DARWIN__/${SHA_MAC_ARM}/g" \
+            -e "s/__SHA256_X86_64_APPLE_DARWIN__/${SHA_MAC_X64}/g" \
+            -e "s/__SHA256_AARCH64_UNKNOWN_LINUX_GNU__/${SHA_LIN_ARM}/g" \
+            -e "s/__SHA256_X86_64_UNKNOWN_LINUX_GNU__/${SHA_LIN_X64}/g" \
+            packaging/homebrew/trace-collector.rb > tap/Formula/trace-collector.rb
+
+          cd tap
+          git config user.name "tracecollective-bot"
+          git config user.email "bot@tracecollective.org"
+          git add Formula/trace-collector.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula already up to date."
+          else
+            git commit -m "trace-collector ${TAG}"
+            git push origin HEAD:main
+          fi
