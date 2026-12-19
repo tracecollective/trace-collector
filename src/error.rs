@@ -41,7 +41,6 @@ impl ExitCode {
     }
 
     /// Convert to a `std::process::ExitCode`.
-    #[must_use]
     pub fn into_process_code(self) -> std::process::ExitCode {
         std::process::ExitCode::from(self.as_u8())
     }
