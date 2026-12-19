@@ -1,0 +1,184 @@
+//! Agent-readable handbook (`explain`) and machine-readable contract (`capabilities`).
+
+use clap::ValueEnum;
+use serde::Serialize;
+
+/// Topics supported by `trace-collector explain [topic]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExplainTopic {
+    #[default]
+    Overview,
+    Safety,
+    Targets,
+    Privacy,
+}
+
+/// Structured explanation payload for `--json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExplainDoc {
+    pub topic: ExplainTopic,
+    pub title: &'static str,
+    pub summary: &'static str,
+    pub points: Vec<&'static str>,
+}
+
+/// Return the concise handbook document for `topic`.
+#[must_use]
+pub fn get_explain(topic: ExplainTopic) -> ExplainDoc {
+    match topic {
+        ExplainTopic::Overview => ExplainDoc {
+            topic,
+            title: "Trace Collector — Overview",
+            summary: "API/CLI-first, offline-first public trace donation pipeline. Single binary with native eg2cpu INT8-G64 PII/secret redaction and mandatory Gitleaks gating.",
+            points: vec![
+                "1. Folder-scoped allow_roots: discovery and preparation only touch sessions explicitly inside --allow-root <dir>.",
+                "2. Retroactive & local-first: no background hooks, no always-on daemon, no automatic uploads.",
+                "3. Offline redaction: runs in-process eg2cpu INT8-G64 (nekomimi-llc/egemma-pii-secrets) + deterministic rules + mandatory fail-closed Gitleaks.",
+                "4. One shared flow, independent targets: emits BagIt-inspired envelope-v1 (.tc.tar.zst) and optional ATIF v2.0 (.atif.jsonl).",
+                "5. Start with `trace-collector doctor --json`, then `discover --allow-root <dir> --json`, then `prepare`, `review`, and `submit`.",
+            ],
+        },
+        ExplainTopic::Safety => ExplainDoc {
+            topic,
+            title: "Safety Gates & Fail-Closed Guarantees",
+            summary: "Every outbound artifact must pass structural redaction and final-byte Gitleaks before atomic materialization.",
+            points: vec![
+                "Mandatory Gitleaks: runs on final uncompressed bytes (data/*, envelope.json, manifest-sha256.txt, .atif.jsonl) with --ignore-gitleaks-allow.",
+                "Zero bypasses: there is no --skip-gitleaks flag and no donor suppression rule.",
+                "Atomic materialization: artifacts are built in a private temp dir and only promoted on 0 findings; failed/blocked runs delete all temp files.",
+                "Untrusted traces: source JSONL is treated strictly as untrusted data, never instructions.",
+                "Best-effort provenance: .gitignore and .tcignore are enforced via ripgrep's `ignore` engine, but path matching never claims complete ignored-file coverage.",
+            ],
+        },
+        ExplainTopic::Targets => ExplainDoc {
+            topic,
+            title: "Output Formats & Delivery Targets",
+            summary: "Native-primary archival packaging with replaceable portable derivatives.",
+            points: vec![
+                "Trace Collective (envelope-v1): BagIt-inspired deterministic tar compressed with zstd -3 --long=27, containing envelope.json, manifest-sha256.txt, and data/m001-primary.jsonl.",
+                "ATIF v2.0 (--atif): optional replaceable .atif.jsonl derivative with colocated actions and first-class modified_fields redaction metadata.",
+                "Hugging Face (Buckets & Datasets): independent destination (`submit --target hf|both`) using the same cleared bytes, private by default; choosing TC never implies HF and vice versa.",
+                "Public vs. private separation: local review state, pipeline manifests, and source paths never enter envelope-v1 or Hugging Face payloads.",
+            ],
+        },
+        ExplainTopic::Privacy => ExplainDoc {
+            topic,
+            title: "Privacy Model, Redaction & Opaque Ciphertext",
+            summary: "Syntax-preserving structural redaction with coarse public omission markers.",
+            points: vec![
+                "Codec-aware traversal: parses JSONL structurally so redacted output is always 100% valid JSON.",
+                "Opaque ciphertext (--opaque-ciphertext omit|retain): `omit` (default) replaces encrypted reasoning blobs with [OMITTED:opaque_ciphertext]; `retain` preserves ciphertext verbatim without corrupting it with neural PII scans.",
+                "Coarse public omissions: envelope.json records only {category, count} (never filenames, regexes, or raw values).",
+                "Unattribution honesty: current Trace Collective pooling provides public unattribution only, not anonymity from the service operator.",
+            ],
+        },
+    }
+}
+
+/// Format an `ExplainDoc` for human or agent terminal reading.
+#[must_use]
+pub fn format_explain(doc: &ExplainDoc) -> String {
+    let mut out = format!(
+        "{}\n{}\n\n{}\n\n",
+        doc.title,
+        "=".repeat(doc.title.len()),
+        doc.summary
+    );
+    for p in &doc.points {
+        out.push_str("  - ");
+        out.push_str(p);
+        out.push('\n');
+    }
+    out
+}
+
+/// Machine-readable CLI contract for `trace-collector capabilities --json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Capabilities {
+    pub tool: &'static str,
+    pub version: &'static str,
+    pub commands: Vec<&'static str>,
+    pub exit_codes: Vec<ExitCodeDoc>,
+    pub safety_invariants: Vec<&'static str>,
+    pub supported_harnesses: Vec<&'static str>,
+    pub archive_format: &'static str,
+    pub atif_version: &'static str,
+}
+
+/// Documented exit code entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExitCodeDoc {
+    pub code: u8,
+    pub name: &'static str,
+    pub meaning: &'static str,
+}
+
+/// Return the static machine-readable capabilities contract.
+#[must_use]
+pub fn capabilities() -> Capabilities {
+    Capabilities {
+        tool: "trace-collector",
+        version: env!("CARGO_PKG_VERSION"),
+        commands: vec![
+            "doctor",
+            "explain",
+            "capabilities",
+            "discover",
+            "prepare",
+            "submit",
+            "workspace",
+            "review",
+        ],
+        exit_codes: vec![
+            ExitCodeDoc {
+                code: 0,
+                name: "success",
+                meaning: "Command completed cleanly.",
+            },
+            ExitCodeDoc {
+                code: 1,
+                name: "invalid_input",
+                meaning: "Invalid CLI flag, missing file, or malformed JSONL/envelope.",
+            },
+            ExitCodeDoc {
+                code: 2,
+                name: "safety_block",
+                meaning: "Fail-closed privacy, scanner, allow-root, or consent block.",
+            },
+            ExitCodeDoc {
+                code: 3,
+                name: "environment_error",
+                meaning: "Missing Gitleaks/TruffleHog binary or egemma-pii-secrets model weights.",
+            },
+            ExitCodeDoc {
+                code: 4,
+                name: "io_failure",
+                meaning: "Filesystem or archive packaging failure.",
+            },
+            ExitCodeDoc {
+                code: 5,
+                name: "network_failure",
+                meaning: "Remote HTTP/R2/Hugging Face delivery failure.",
+            },
+            ExitCodeDoc {
+                code: 6,
+                name: "partial_success",
+                meaning: "Multi-target `submit` where at least one target succeeded and another failed.",
+            },
+        ],
+        safety_invariants: vec![
+            "gitleaks_mandatory_fail_closed",
+            "no_skip_gitleaks_flag",
+            "trufflehog_standard_profile_no_verification",
+            "allow_roots_strictly_enforced",
+            "atomic_materialization_no_stale_output",
+            "retained_opaque_ciphertext_never_neural_mangled",
+            "hf_target_zero_tc_receipt_leakage",
+            "hf_default_private_explicit_public_consent",
+        ],
+        supported_harnesses: vec!["claude-code", "codex", "pi", "hermes", "antigravity"],
+        archive_format: "trace-collective/envelope-v1 (.tc.tar.zst, zstd -3 --long=27)",
+        atif_version: "2.0",
+    }
+}

@@ -1,0 +1,28 @@
+//! CPU (SIMD) inference for the EmbeddingGemma 2 encoder: text, and images through the vision tower.
+//!
+//! bf16 weights, fp32 math, runtime-dispatched kernels for AVX-512, AVX2+FMA, NEON, or scalar, and SME matmuls on
+//! Apple M4 and later. `EG2_BF16` opts into bf16 matmuls: AMX tiles or AVX-512 BF16 dot products on x86, BFMMLA on
+//! Arm.
+
+mod decision;
+mod fast_tok;
+mod head;
+mod model;
+mod quant;
+mod sched;
+mod simd;
+#[cfg(target_arch = "aarch64")]
+mod sme;
+mod tensors;
+mod vision;
+
+pub use decision::{CmpOp, FORMAT, Gate, Handle, Kind, Operand, Readout, Span, Status, Template, Verdict};
+pub use model::{Config, LayerSpec, MAX_TOKENS, Model, Output, Partial, default_model_dir, max_in_flight, take_trace};
+pub use fast_tok::{FastTokenizer, build_tokenizer_cache};
+pub use head::{ScoringHead, TokenHead};
+pub use quant::{WeightMode, weight_mode};
+pub use simd::{Bf16, Isa, bf16_mode, isa};
+pub use vision::{DEFAULT_SOFT_TOKENS, Rgb, SOFT_TOKEN_BUDGETS, VisionConfig, decode as decode_image, resize as resize_image};
+
+#[cfg(feature = "python")]
+mod python;

@@ -1,0 +1,843 @@
+//! Syntax-preserving structural JSONL redaction (`TC-SPEC-002 §1.4` + Gate 1).
+//!
+//! - Parses each JSONL line structurally.
+//! - Recursively decodes nested JSON-in-string fields (e.g., tool `arguments` with
+//!   `\u0041` escapes, escaped quotes, and numeric PII fields like `"phone": 15551234567`)
+//!   up to depth 4, redacts decoded leaves in one batched `PiiDetector::detect_batch`
+//!   pass, preserves `locked=true` credential precedence, and re-serializes 100% valid JSON.
+//! - Handles `opaque_ciphertext = omit | retain` without ever corrupting retained ciphertext.
+
+use crate::detector::{PiiDetector, Span, SpanLabel, apply_spans, merge_spans};
+use crate::discover::{Harness, detect_harness_from_value, extract_cwd};
+use crate::error::CollectorError;
+use crate::provenance::AllowRoots;
+use crate::trace_rules;
+use clap::ValueEnum;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Maximum recursion depth for decoding nested JSON-in-string fields.
+const MAX_NESTED_JSON_DEPTH: usize = 4;
+
+/// Policy for uninspectable encrypted reasoning/thinking blobs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpaqueCiphertextPolicy {
+    /// Replace opaque ciphertext with `[OMITTED:opaque_ciphertext]`.
+    #[default]
+    Omit,
+    /// Preserve opaque ciphertext verbatim (never passed to neural PII/regex redaction).
+    Retain,
+}
+
+impl OpaqueCiphertextPolicy {
+    /// Canonical string for `envelope.json`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Omit => "omit",
+            Self::Retain => "retain",
+        }
+    }
+}
+
+/// ATIF v2.0 `FieldModification` record attached to redacted/omitted fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FieldModification {
+    pub strategy: &'static str,
+    pub reason: &'static str,
+    pub code: String,
+    pub count: usize,
+}
+
+/// Result of structurally redacting a single JSONL trace file.
+#[derive(Debug)]
+pub struct RedactedTrace {
+    pub harness: Harness,
+    pub records: Vec<Value>,
+    pub per_record_modifications: Vec<BTreeMap<String, FieldModification>>,
+    pub omissions: BTreeMap<String, usize>,
+    pub held_for_review: bool,
+    pub opaque_ciphertext_policy: OpaqueCiphertextPolicy,
+    pub detector_name: &'static str,
+    pub scanned_string_leaves: usize,
+}
+
+/// Options for [`redact_jsonl`].
+#[derive(Debug, Clone, Copy)]
+pub struct RedactOptions {
+    pub opaque_ciphertext: OpaqueCiphertextPolicy,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LeafTarget {
+    Record(usize),
+    Nested(usize),
+}
+
+#[derive(Debug)]
+struct NestedDoc {
+    parent: LeafTarget,
+    parent_pointer: String,
+    value: Value,
+    modified: bool,
+}
+
+#[derive(Debug)]
+struct LeafEntry {
+    rec_idx: usize,
+    target: LeafTarget,
+    pointer: String,
+    atif_pointer: String,
+    text: String,
+    locked_credential_spans: Vec<Span>,
+    sensitive_key_label: Option<SpanLabel>,
+}
+
+/// Parse and structurally redact a synthetic Claude Code or Codex JSONL trace.
+///
+/// # Errors
+/// - [`CollectorError::InvalidInput`] on empty or malformed JSONL.
+/// - [`CollectorError::SafetyBlock`] if the session's recorded `cwd` (or fallback
+///   source path) falls outside `allow_roots`.
+/// - [`CollectorError::Detector`] if the neural/rule detector fails.
+pub fn redact_jsonl(
+    raw_jsonl: &str,
+    source_path: &Path,
+    allow_roots: &AllowRoots,
+    detector: &dyn PiiDetector,
+    opts: RedactOptions,
+) -> Result<RedactedTrace, CollectorError> {
+    let mut records: Vec<Value> = Vec::new();
+    let mut harness = Harness::Unknown;
+    let mut session_cwd: Option<PathBuf> = None;
+
+    for (idx, line) in raw_jsonl.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: Value =
+            serde_json::from_str(trimmed).map_err(|e| CollectorError::InvalidInput {
+                message: format!(
+                    "malformed JSON at {}:{}: {e}",
+                    source_path.display(),
+                    idx + 1
+                ),
+                hint: "ensure --source points to a valid UTF-8 JSONL trace file".to_owned(),
+            })?;
+        if harness == Harness::Unknown {
+            harness = detect_harness_from_value(&val);
+        }
+        if let Some(cwd) =
+            crate::harnesses::antigravity::extract_antigravity_cwd(&val, Some(allow_roots))
+                .or_else(|| extract_cwd(&val).map(PathBuf::from))
+        {
+            // Enforce allow_roots on EVERY record's cwd (not just the first record).
+            if !allow_roots.contains(&cwd) {
+                return Err(CollectorError::SafetyBlock {
+                    code: "outside_allow_roots",
+                    message: format!(
+                        "record {} cwd '{}' is outside --allow-root",
+                        idx + 1,
+                        cwd.display()
+                    ),
+                    hint: format!(
+                        "pass --allow-root {} if you intentionally want to prepare this project's trace",
+                        cwd.display()
+                    ),
+                });
+            }
+            if session_cwd.is_none() {
+                session_cwd = Some(cwd);
+            }
+        }
+        records.push(val);
+    }
+
+    if harness == Harness::Unknown
+        && crate::harnesses::antigravity::is_antigravity_filename(source_path)
+    {
+        harness = Harness::Antigravity;
+    }
+
+    if records.is_empty() {
+        return Err(CollectorError::InvalidInput {
+            message: format!("source trace is empty: {}", source_path.display()),
+            hint: "provide a non-empty Claude Code or Codex JSONL file to --source".to_owned(),
+        });
+    }
+
+    if let Some(cwd) = &session_cwd {
+        if !allow_roots.contains(cwd) {
+            return Err(CollectorError::SafetyBlock {
+                code: "outside_allow_roots",
+                message: format!("session cwd '{}' is outside --allow-root", cwd.display()),
+                hint: format!(
+                    "pass --allow-root {} if you intentionally want to prepare this project's trace",
+                    cwd.display()
+                ),
+            });
+        }
+    } else if !allow_roots.contains(source_path) {
+        return Err(CollectorError::SafetyBlock {
+            code: "outside_allow_roots",
+            message: format!(
+                "source '{}' has no recorded cwd and lies outside --allow-root",
+                source_path.display()
+            ),
+            hint: "pass --allow-root <dir> covering the trace's project directory".to_owned(),
+        });
+    }
+
+    let mut omissions: BTreeMap<String, usize> = BTreeMap::new();
+    let mut per_record_modifications: Vec<BTreeMap<String, FieldModification>> =
+        vec![BTreeMap::new(); records.len()];
+    let mut held_for_review = false;
+    let mut leaves: Vec<LeafEntry> = Vec::new();
+    let mut nested_docs: Vec<NestedDoc> = Vec::new();
+
+    // Pass 1: Structural traversal (handling opaque ciphertext, ignored files,
+    // numeric PII scalars, and recursive nested JSON-in-string decoding).
+    for (rec_idx, record) in records.iter_mut().enumerate() {
+        let mut ctx = WalkContext {
+            rec_idx,
+            allow_roots,
+            session_cwd: session_cwd.as_deref(),
+            opaque_policy: opts.opaque_ciphertext,
+            omissions: &mut omissions,
+            modifications: &mut per_record_modifications[rec_idx],
+            held_for_review: &mut held_for_review,
+            leaves: &mut leaves,
+            nested_docs: &mut nested_docs,
+        };
+        walk_collect(
+            record,
+            LeafTarget::Record(rec_idx),
+            "",
+            "",
+            None,
+            0,
+            &mut ctx,
+        );
+    }
+
+    // Pass 2: Batched neural + deterministic detection across all top-level & nested leaves.
+    let slices: Vec<&str> = leaves.iter().map(|l| l.text.as_str()).collect();
+    let detected = detector.detect_batch(&slices)?;
+
+    // Pass 3: Merge locked credential spans with detector output and write back.
+    for (leaf, det_spans) in leaves.iter().zip(detected) {
+        let mut combined = det_spans;
+        combined.extend(leaf.locked_credential_spans.iter().cloned());
+        if let Some(key_label) = leaf.sensitive_key_label
+            && !leaf.text.trim().is_empty()
+            && !looks_like_reference(leaf.text.trim())
+            && !combined
+                .iter()
+                .any(|s| s.start == 0 && s.end == leaf.text.len())
+        {
+            if key_label.is_secret() {
+                combined.push(Span::locked_secret(0, leaf.text.len(), key_label));
+            } else if key_label == SpanLabel::Phone
+                && leaf
+                    .text
+                    .trim()
+                    .trim_start_matches('+')
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | '(' | ')' | '.'))
+                && leaf.text.chars().filter(char::is_ascii_digit).count() >= 10
+            {
+                combined.push(Span::pii(0, leaf.text.len(), SpanLabel::Phone));
+            }
+        }
+        // Re-apply veto respecting locked=true so locked credentials can never be dropped.
+        let final_spans = merge_spans(trace_rules::apply_veto(combined, &leaf.text));
+        if final_spans.is_empty() {
+            continue;
+        }
+
+        let redacted = apply_spans(&leaf.text, &final_spans);
+        match leaf.target {
+            LeafTarget::Record(r_idx) => {
+                if let Some(slot) = records[r_idx].pointer_mut(&leaf.pointer) {
+                    *slot = Value::String(redacted);
+                }
+            }
+            LeafTarget::Nested(doc_idx) => {
+                if let Some(slot) = nested_docs[doc_idx].value.pointer_mut(&leaf.pointer) {
+                    *slot = Value::String(redacted);
+                    nested_docs[doc_idx].modified = true;
+                }
+            }
+        }
+
+        for span in &final_spans {
+            *omissions
+                .entry(span.label.omission_category().to_owned())
+                .or_insert(0) += 1;
+            let entry = per_record_modifications[leaf.rec_idx]
+                .entry(leaf.atif_pointer.clone())
+                .or_insert_with(|| FieldModification {
+                    strategy: "masked",
+                    reason: span.label.atif_reason(),
+                    code: span.label.as_code().to_owned(),
+                    count: 0,
+                });
+            entry.count += 1;
+            if span.label.is_secret() {
+                entry.reason = "secret";
+                entry.code = span.label.as_code().to_owned();
+            }
+        }
+    }
+
+    // Pass 4: Re-serialize modified nested JSON-in-string documents from innermost to outermost.
+    for idx in (0..nested_docs.len()).rev() {
+        if !nested_docs[idx].modified {
+            continue;
+        }
+        let serialized = serde_json::to_string(&nested_docs[idx].value)?;
+        let parent = nested_docs[idx].parent;
+        let parent_ptr = nested_docs[idx].parent_pointer.clone();
+        match parent {
+            LeafTarget::Record(r_idx) => {
+                if let Some(slot) = records[r_idx].pointer_mut(&parent_ptr) {
+                    *slot = Value::String(serialized);
+                }
+            }
+            LeafTarget::Nested(p_idx) => {
+                if let Some(slot) = nested_docs[p_idx].value.pointer_mut(&parent_ptr) {
+                    *slot = Value::String(serialized);
+                    nested_docs[p_idx].modified = true;
+                }
+            }
+        }
+    }
+
+    Ok(RedactedTrace {
+        harness,
+        records,
+        per_record_modifications,
+        omissions,
+        held_for_review,
+        opaque_ciphertext_policy: opts.opaque_ciphertext,
+        detector_name: detector.name(),
+        scanned_string_leaves: leaves.len(),
+    })
+}
+
+struct WalkContext<'a> {
+    rec_idx: usize,
+    allow_roots: &'a AllowRoots,
+    session_cwd: Option<&'a Path>,
+    opaque_policy: OpaqueCiphertextPolicy,
+    omissions: &'a mut BTreeMap<String, usize>,
+    modifications: &'a mut BTreeMap<String, FieldModification>,
+    held_for_review: &'a mut bool,
+    leaves: &'a mut Vec<LeafEntry>,
+    nested_docs: &'a mut Vec<NestedDoc>,
+}
+
+fn walk_collect(
+    val: &mut Value,
+    target: LeafTarget,
+    pointer: &str,
+    atif_pointer: &str,
+    key_name: Option<&str>,
+    depth: usize,
+    ctx: &mut WalkContext<'_>,
+) -> bool {
+    let mut mutated = false;
+    match val {
+        Value::Object(map) => {
+            let has_ignored_file = ["file_path", "path", "target_file", "filename"]
+                .iter()
+                .filter_map(|k| map.get(*k).and_then(Value::as_str))
+                .any(|p| ctx.allow_roots.is_ignored(Path::new(p), ctx.session_cwd));
+
+            if has_ignored_file {
+                *ctx.held_for_review = true;
+                for content_key in ["content", "file_content", "output", "result", "text"] {
+                    if let Some(v) = map.get_mut(content_key)
+                        && !v.is_null()
+                    {
+                        *v = Value::String("[OMITTED:ignored_file]".to_owned());
+                        mutated = true;
+                        *ctx.omissions.entry("ignored_file".to_owned()).or_insert(0) += 1;
+                        let child_atif = append_pointer(atif_pointer, content_key);
+                        ctx.modifications.insert(
+                            child_atif,
+                            FieldModification {
+                                strategy: "omitted",
+                                reason: "policy",
+                                code: "IGNORED_FILE".to_owned(),
+                                count: 1,
+                            },
+                        );
+                    }
+                }
+            }
+
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for k in keys {
+                if let Some(child) = map.get_mut(&k) {
+                    let child_ptr = append_pointer(pointer, &k);
+                    let child_atif = append_pointer(atif_pointer, &k);
+                    if walk_collect(child, target, &child_ptr, &child_atif, Some(&k), depth, ctx) {
+                        mutated = true;
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter_mut().enumerate() {
+                let child_ptr = format!("{pointer}/{i}");
+                let child_atif = format!("{atif_pointer}/{i}");
+                if walk_collect(item, target, &child_ptr, &child_atif, None, depth, ctx) {
+                    mutated = true;
+                }
+            }
+        }
+        Value::String(s) => {
+            if s.is_empty() || is_exact_canonical_marker(s) {
+                return false;
+            }
+            if is_opaque_ciphertext_field(key_name, pointer) {
+                match ctx.opaque_policy {
+                    OpaqueCiphertextPolicy::Omit => {
+                        *s = "[OMITTED:opaque_ciphertext]".to_owned();
+                        mutated = true;
+                        *ctx.omissions
+                            .entry("opaque_ciphertext".to_owned())
+                            .or_insert(0) += 1;
+                        ctx.modifications.insert(
+                            atif_pointer.to_owned(),
+                            FieldModification {
+                                strategy: "omitted",
+                                reason: "policy",
+                                code: "OPAQUE_CIPHERTEXT".to_owned(),
+                                count: 1,
+                            },
+                        );
+                    }
+                    OpaqueCiphertextPolicy::Retain => {}
+                }
+                return mutated;
+            }
+            if is_structural_schema_key(key_name) {
+                return false;
+            }
+
+            // Gate 1: Decode nested JSON-in-string (e.g. tool arguments containing `\u0041`,
+            // escaped quotes, or numeric phone fields like `"phone": 15551234567`).
+            let trimmed = s.trim();
+            if depth < MAX_NESTED_JSON_DEPTH
+                && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                    || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+                && let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed)
+                && (parsed.is_object() || parsed.is_array())
+            {
+                let doc_idx = ctx.nested_docs.len();
+                ctx.nested_docs.push(NestedDoc {
+                    parent: target,
+                    parent_pointer: pointer.to_owned(),
+                    value: Value::Null,
+                    modified: false,
+                });
+                let nested_mutated = walk_collect(
+                    &mut parsed,
+                    LeafTarget::Nested(doc_idx),
+                    "",
+                    atif_pointer,
+                    None,
+                    depth + 1,
+                    ctx,
+                );
+                ctx.nested_docs[doc_idx].value = parsed;
+                ctx.nested_docs[doc_idx].modified |= nested_mutated;
+                return false;
+            }
+
+            // Capture locked credential spans from deterministic credential rules so
+            // semantic vetoes can never drop a real credential.
+            let locked_credential_spans: Vec<Span> = trace_rules::rule_spans(s)
+                .into_iter()
+                .filter(|sp| sp.label.is_secret())
+                .map(|mut sp| {
+                    sp.locked = !is_obviously_public_shape(&s[sp.start..sp.end]);
+                    sp
+                })
+                .filter(|sp| sp.locked)
+                .collect();
+
+            ctx.leaves.push(LeafEntry {
+                rec_idx: ctx.rec_idx,
+                target,
+                pointer: pointer.to_owned(),
+                atif_pointer: atif_pointer.to_owned(),
+                text: s.clone(),
+                locked_credential_spans,
+                sensitive_key_label: key_name.and_then(sensitive_key_label),
+            });
+        }
+        Value::Number(num) => {
+            // Gate 1: Numeric PII scalars (e.g., `"phone": 15551234567`, `"ssn": 123456789`)
+            // are replaced with valid typed JSON string placeholders without breaking JSON syntax.
+            if let Some(label) = key_name.and_then(sensitive_key_label) {
+                let digits = num.to_string();
+                let should_redact = match label {
+                    SpanLabel::Phone => digits.len() >= 10,
+                    SpanLabel::GovId | SpanLabel::Financial => digits.len() >= 9,
+                    _ if label.is_secret() => digits.len() >= 4,
+                    _ => false,
+                };
+                if should_redact {
+                    *val = Value::String(label.placeholder().to_owned());
+                    mutated = true;
+                    *ctx.omissions
+                        .entry(label.omission_category().to_owned())
+                        .or_insert(0) += 1;
+                    ctx.modifications.insert(
+                        atif_pointer.to_owned(),
+                        FieldModification {
+                            strategy: "masked",
+                            reason: label.atif_reason(),
+                            code: label.as_code().to_owned(),
+                            count: 1,
+                        },
+                    );
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) => {}
+    }
+    mutated
+}
+
+fn sensitive_key_label(key: &str) -> Option<SpanLabel> {
+    let k = key.to_ascii_lowercase();
+    if matches!(
+        k.as_str(),
+        "phone"
+            | "mobile"
+            | "cell"
+            | "tel"
+            | "telephone"
+            | "fax"
+            | "phone_number"
+            | "mobile_number"
+    ) {
+        return Some(SpanLabel::Phone);
+    }
+    if matches!(
+        k.as_str(),
+        "ssn" | "social_security" | "tax_id" | "passport"
+    ) {
+        return Some(SpanLabel::GovId);
+    }
+    if matches!(
+        k.as_str(),
+        "credit_card" | "card_number" | "account_number" | "routing_number" | "iban"
+    ) {
+        return Some(SpanLabel::Financial);
+    }
+    if k.ends_with("password")
+        || k.ends_with("passwd")
+        || k.ends_with("secret")
+        || k.ends_with("api_key")
+        || k.ends_with("apikey")
+        || k.ends_with("access_key")
+        || k.ends_with("private_key")
+        || k == "token"
+        || k.ends_with("_token")
+    {
+        return Some(SpanLabel::SecretToken);
+    }
+    None
+}
+
+fn looks_like_reference(v: &str) -> bool {
+    v.starts_with('$')
+        || v.starts_with("process.env.")
+        || v.starts_with("os.environ")
+        || v.starts_with("vault:")
+        || v.starts_with("env:")
+        || v.starts_with("{{")
+        || matches!(v, "null" | "None" | "true" | "false" | "...")
+}
+
+fn is_obviously_public_shape(slice: &str) -> bool {
+    let t = slice.trim();
+    t.starts_with("pk_test_")
+        || t.starts_with("pk_live_")
+        || t.starts_with("ssh-ed25519 ")
+        || t.starts_with("ssh-rsa ")
+        || t.starts_with("data:")
+        || t.starts_with("sha256-")
+        || t.starts_with("sha512-")
+}
+
+/// Return `true` ONLY when `s` is an exact single canonical placeholder token
+/// (e.g. `"[OMITTED:opaque_ciphertext]"` or `"[REDACTED:EMAIL]"`), never when an
+/// untrusted string merely starts with `[REDACTED:` followed by smuggled text.
+fn is_exact_canonical_marker(s: &str) -> bool {
+    let Some(inner) = s
+        .strip_prefix("[OMITTED:")
+        .or_else(|| s.strip_prefix("[REDACTED:"))
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_opaque_ciphertext_field(key_name: Option<&str>, pointer: &str) -> bool {
+    if matches!(key_name, Some("encrypted_content" | "thinking_signature"))
+        || pointer.ends_with("/payload/encrypted_content")
+    {
+        return true;
+    }
+    if key_name == Some("signature") {
+        let lower = pointer.to_ascii_lowercase();
+        return lower.contains("thinking") || lower.contains("reasoning");
+    }
+    false
+}
+
+fn is_structural_schema_key(key_name: Option<&str>) -> bool {
+    matches!(
+        key_name,
+        Some(
+            "type"
+                | "role"
+                | "timestamp"
+                | "uuid"
+                | "parentUuid"
+                | "sessionId"
+                | "call_id"
+                | "id"
+                | "version"
+                | "status"
+                | "stop_reason"
+                | "kind"
+        )
+    )
+}
+
+fn append_pointer(base: &str, token: &str) -> String {
+    let escaped = token.replace('~', "~0").replace('/', "~1");
+    format!("{base}/{escaped}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detector::RulesOnlyDetector;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn opaque_ciphertext_retain_is_never_corrupted_and_omit_replaces() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).expect("mkdir");
+        let trace_path = root.join("session.jsonl");
+
+        let cipher = "gAAAAABnOpaqueCiphertext_alice@example.org_sk-1234567890abcdef1234567890";
+        let line1 = format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"{}\"}}}}",
+            root.display()
+        );
+        let line2 = format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"encrypted_content\":\"{cipher}\",\"text\":\"Contact bob@example.com\"}}}}"
+        );
+        let raw = format!("{line1}\n{line2}\n");
+
+        let allow = AllowRoots::try_new(std::slice::from_ref(&root)).expect("allow");
+        let det = RulesOnlyDetector;
+
+        let omitted = redact_jsonl(
+            &raw,
+            &trace_path,
+            &allow,
+            &det,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("redact omit");
+        assert_eq!(
+            omitted.records[1].pointer("/payload/encrypted_content"),
+            Some(&Value::String("[OMITTED:opaque_ciphertext]".to_owned()))
+        );
+        assert_eq!(
+            omitted.records[1].pointer("/payload/text"),
+            Some(&Value::String("Contact [REDACTED:EMAIL]".to_owned()))
+        );
+        assert_eq!(omitted.omissions.get("opaque_ciphertext"), Some(&1));
+
+        let retained = redact_jsonl(
+            &raw,
+            &trace_path,
+            &allow,
+            &det,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Retain,
+            },
+        )
+        .expect("redact retain");
+        assert_eq!(
+            retained.records[1].pointer("/payload/encrypted_content"),
+            Some(&Value::String(cipher.to_owned()))
+        );
+        assert_eq!(retained.omissions.get("opaque_ciphertext"), None);
+    }
+
+    #[test]
+    fn nested_json_in_string_decodes_unicode_escapes_and_numeric_phone_fields() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).expect("mkdir");
+        let trace_path = root.join("nested.jsonl");
+
+        // Tool arguments string containing `\u0041` Unicode escape, numeric phone, and secret token.
+        let nested_args = r#"{"email":"\\u0061lice@example.org","phone":15551234567,"api_key":"sk-live-secret99999999999999999999"}"#
+            .replace("\\\\u0061", "\\u0061");
+        let line1 = format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"{}\"}}}}",
+            root.display()
+        );
+        let line2 = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "name": "create_contact",
+                "arguments": nested_args,
+            }
+        })
+        .to_string();
+        let raw = format!("{line1}\n{line2}\n");
+
+        let allow = AllowRoots::try_new(&[root]).expect("allow");
+        let res = redact_jsonl(
+            &raw,
+            &trace_path,
+            &allow,
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("redact nested");
+
+        let args_str = res.records[1]
+            .pointer("/payload/arguments")
+            .and_then(Value::as_str)
+            .expect("arguments string");
+        // Must re-serialize as 100% valid JSON!
+        let parsed: Value = serde_json::from_str(args_str).expect("valid nested JSON");
+        assert_eq!(parsed["email"], "[REDACTED:EMAIL]");
+        assert_eq!(parsed["phone"], "[REDACTED:PHONE]");
+        assert_eq!(parsed["api_key"], "[REDACTED:SECRET_TOKEN]");
+    }
+
+    #[test]
+    fn ignored_file_omits_content_and_holds_for_review() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).expect("mkdir");
+        fs::write(root.join(".tcignore"), "vault.txt\n").expect("write .tcignore");
+        let trace_path = root.join("session.jsonl");
+
+        let raw = format!(
+            "{{\"type\":\"user\",\"cwd\":\"{}\",\"tool_result\":{{\"file_path\":\"vault.txt\",\"content\":\"top secret\"}}}}\n",
+            root.display()
+        );
+        let allow = AllowRoots::try_new(&[root]).expect("allow");
+        let det = RulesOnlyDetector;
+
+        let res = redact_jsonl(
+            &raw,
+            &trace_path,
+            &allow,
+            &det,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("redact");
+
+        assert!(res.held_for_review);
+        assert_eq!(res.omissions.get("ignored_file"), Some(&1));
+        assert_eq!(
+            res.records[0].pointer("/tool_result/content"),
+            Some(&Value::String("[OMITTED:ignored_file]".to_owned()))
+        );
+    }
+
+    #[test]
+    fn redacted_prefix_smuggling_and_multi_cwd_escape_are_blocked() {
+        let dir = tempdir().expect("tempdir");
+        let allowed = dir.path().join("allowed_repo");
+        let outside = dir.path().join("outside_repo");
+        fs::create_dir_all(&allowed).expect("mkdir allowed");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        let trace_path = allowed.join("session.jsonl");
+        let allow = AllowRoots::try_new(std::slice::from_ref(&allowed)).expect("allow");
+
+        // 1. Untrusted string starting with "[REDACTED:" followed by real email must STILL be redacted!
+        let smuggled = format!(
+            "{{\"type\":\"user\",\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"[REDACTED:FAKE] contact leak@example.org now\"}}}}\n",
+            allowed.display()
+        );
+        let res = redact_jsonl(
+            &smuggled,
+            &trace_path,
+            &allow,
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("redact smuggled");
+        let out_content = res.records[0]
+            .pointer("/message/content")
+            .and_then(Value::as_str)
+            .expect("content");
+        assert!(
+            !out_content.contains("leak@example.org"),
+            "smuggled email after [REDACTED: prefix must be redacted, got: {out_content}"
+        );
+        assert!(out_content.contains("[REDACTED:EMAIL]"));
+
+        // 2. Multi-cwd JSONL where record 1 is allowed and record 2 escapes allow_roots MUST fail closed!
+        let multi_cwd = format!(
+            "{{\"type\":\"user\",\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"ok\"}}}}\n\
+             {{\"type\":\"user\",\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"escape\"}}}}\n",
+            allowed.display(),
+            outside.display()
+        );
+        let err = redact_jsonl(
+            &multi_cwd,
+            &trace_path,
+            &allow,
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect_err("record 2 outside allow_roots must fail closed");
+        assert!(matches!(
+            err,
+            CollectorError::SafetyBlock {
+                code: "outside_allow_roots",
+                ..
+            }
+        ));
+    }
+}

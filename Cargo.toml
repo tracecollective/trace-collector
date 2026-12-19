@@ -1,0 +1,59 @@
+[package]
+name = "trace-collector"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Offline-first CLI for safely preparing, redacting, reviewing, and donating coding-agent traces"
+license = "MIT"
+repository = "https://github.com/tracecollective/trace-collector"
+homepage = "https://tracecollective.org"
+readme = "README.md"
+
+[lib]
+name = "trace_collector"
+path = "src/lib.rs"
+
+[[bin]]
+name = "trace-collector"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1.10"
+clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
+crossterm = "0.28"
+eg2cpu = { path = "crates/eg2cpu" }
+ignore = "0.4"
+ratatui = "0.29"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3.14"
+thiserror = "2.0"
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "fs", "time", "sync", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+zstd = "0.13"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+elided_lifetimes_in_paths = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3

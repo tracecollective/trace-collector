@@ -1,0 +1,702 @@
+//! Comprehensive synthetic tests for Gate 4b:
+//! - Pi JSONL, Hermes SQLite (read-only per-row isolation), and Antigravity (`transcript.jsonl`)
+//! - Incremental per-project workspace loop (auto-`.gitignore`, `list`, `grep`, `reject`)
+//! - Recall-first masked-by-default `ratatui` review TUI (headless state machine, `TestBackend`,
+//!   non-TTY text, `--json`, and mandatory Gitleaks non-bypass)
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use rusqlite::Connection;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::tempdir;
+use trace_collector::detector::RulesOnlyDetector;
+use trace_collector::discover::{DiscoverOptions, Harness, discover_sessions};
+use trace_collector::envelope::{PackageOptions, package_envelope_v1};
+use trace_collector::error::ExitCode;
+use trace_collector::gitleaks::probe_gitleaks;
+use trace_collector::harnesses::hermes::extract_hermes_session_jsonl;
+use trace_collector::provenance::AllowRoots;
+use trace_collector::redactor::{OpaqueCiphertextPolicy, RedactOptions, redact_jsonl};
+use trace_collector::review_tui::{
+    BANNER_AMBER_WARNINGS, BANNER_MANDATORY_GITLEAKS_HOLD, BANNER_NO_AUTOMATED_FINDINGS,
+    BannerSeverity, ColorMode, FilterMode, ReviewAction, ReviewKey, draw_ui, load_review_target,
+};
+use trace_collector::workspace::{
+    CaseSensitivity, DismissalRequest, FindingMandate, HoldOrigin, RecordHeldInput,
+    RecordPreparedInput, SessionStatus, WORKSPACE_STATE_FORMAT, Workspace,
+    ensure_workspace_gitignore,
+};
+
+fn create_synthetic_hermes_db(db_path: &Path, allowed_proj: &Path, other_proj: &Path) {
+    let conn = Connection::open(db_path).expect("create synthetic hermes sqlite db");
+    conn.execute_batch(
+        "CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            cwd TEXT,
+            metadata TEXT
+        );
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            cwd TEXT
+        );
+        CREATE TABLE unrelated_secrets (
+            id INTEGER PRIMARY KEY,
+            secret_value TEXT NOT NULL
+        );",
+    )
+    .expect("create schema");
+
+    conn.execute(
+        "INSERT INTO sessions (id, cwd, metadata) VALUES (?1, ?2, ?3)",
+        (
+            "hermes-allowed-1",
+            allowed_proj.to_string_lossy().as_ref(),
+            "{}",
+        ),
+    )
+    .expect("insert allowed session");
+
+    conn.execute(
+        "INSERT INTO sessions (id, cwd, metadata) VALUES (?1, ?2, ?3)",
+        (
+            "hermes-other-2",
+            other_proj.to_string_lossy().as_ref(),
+            "{}",
+        ),
+    )
+    .expect("insert other session");
+
+    conn.execute(
+        "INSERT INTO sessions (id, cwd, metadata) VALUES (?1, NULL, ?2)",
+        ("hermes-no-cwd-3", "{}"),
+    )
+    .expect("insert no-cwd session");
+
+    conn.execute(
+        "INSERT INTO sessions (id, cwd, metadata) VALUES (?1, ?2, ?3)",
+        (
+            "hermes-mixed-row-4",
+            allowed_proj.to_string_lossy().as_ref(),
+            "{}",
+        ),
+    )
+    .expect("insert mixed-row session");
+
+    conn.execute(
+        "INSERT INTO messages (id, session_id, role, content, cwd) VALUES (1, 'hermes-allowed-1', 'user', 'Fix parser bug for alice@example.org', ?1)",
+        [allowed_proj.to_string_lossy().as_ref()],
+    )
+    .expect("insert allowed msg 1");
+    conn.execute(
+        "INSERT INTO messages (id, session_id, role, content, cwd) VALUES (2, 'hermes-allowed-1', 'assistant', 'Updated parser cleanly.', ?1)",
+        [allowed_proj.to_string_lossy().as_ref()],
+    )
+    .expect("insert allowed msg 2");
+
+    conn.execute(
+        "INSERT INTO messages (id, session_id, role, content, cwd) VALUES (3, 'hermes-other-2', 'user', 'TOP_SECRET_OTHER_PROJECT_PAYLOAD', ?1)",
+        [other_proj.to_string_lossy().as_ref()],
+    )
+    .expect("insert other msg");
+
+    // Session 4 has an allowed session cwd, but a message row pointing to other_proj.
+    conn.execute(
+        "INSERT INTO messages (id, session_id, role, content, cwd) VALUES (4, 'hermes-mixed-row-4', 'user', 'Cross-project message leak', ?1)",
+        [other_proj.to_string_lossy().as_ref()],
+    )
+    .expect("insert mixed-row msg");
+
+    conn.execute(
+        "INSERT INTO unrelated_secrets (id, secret_value) VALUES (1, 'UNRELATED_TABLE_DATA')",
+        [],
+    )
+    .expect("insert unrelated table row");
+}
+
+#[test]
+fn discover_supports_pi_hermes_sqlite_and_antigravity_with_strict_allow_roots() {
+    let dir = tempdir().expect("tempdir");
+    let allowed = dir.path().join("allowed_repo");
+    let other = dir.path().join("other_repo");
+    let pi_dir = dir.path().join("pi_sessions");
+    let ag_dir = dir.path().join("antigravity_brain");
+    let hermes_db = dir.path().join("state.db");
+
+    fs::create_dir_all(&allowed).expect("mkdir allowed");
+    fs::create_dir_all(&other).expect("mkdir other");
+    fs::create_dir_all(&pi_dir).expect("mkdir pi");
+    fs::create_dir_all(ag_dir.join("conv-allowed/.system_generated/logs")).expect("mkdir ag1");
+    fs::create_dir_all(ag_dir.join("conv-other/.system_generated/logs")).expect("mkdir ag2");
+
+    // Pi sessions (1 allowed, 1 outside)
+    fs::write(
+        pi_dir.join("pi-allowed.jsonl"),
+        format!(
+            concat!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"pi-sess-1\",\"cwd\":\"{cwd}\"}}\n",
+                "{{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"hello pi\"}}}}\n"
+            ),
+            cwd = allowed.display()
+        ),
+    )
+    .expect("write pi allowed");
+    fs::write(
+        pi_dir.join("pi-other.jsonl"),
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"pi-sess-2\",\"cwd\":\"{}\"}}\n",
+            other.display()
+        ),
+    )
+    .expect("write pi other");
+
+    // Antigravity sessions (1 allowed with both transcript.jsonl & transcript_full.jsonl, 1 outside)
+    let ag_allowed_logs = ag_dir.join("conv-allowed/.system_generated/logs");
+    fs::write(
+        ag_allowed_logs.join("transcript.jsonl"),
+        format!(
+            concat!(
+                "{{\"conversation_id\":\"conv-allowed\",\"workspace_roots\":[\"{cwd}\"],\"role\":\"user\",\"content\":\"dogfood antigravity\"}}\n",
+                "{{\"conversation_id\":\"conv-allowed\",\"role\":\"assistant\",\"content\":\"done\"}}\n"
+            ),
+            cwd = allowed.display()
+        ),
+    )
+    .expect("write ag allowed");
+    // Sibling transcript_full.jsonl must NOT be double-counted when transcript.jsonl exists.
+    fs::write(
+        ag_allowed_logs.join("transcript_full.jsonl"),
+        format!(
+            "{{\"conversation_id\":\"conv-allowed\",\"workspace_roots\":[\"{}\"],\"role\":\"user\",\"content\":\"full\"}}\n",
+            allowed.display()
+        ),
+    )
+    .expect("write ag full");
+    fs::write(
+        ag_dir.join("conv-other/.system_generated/logs/transcript.jsonl"),
+        format!(
+            "{{\"conversation_id\":\"conv-other\",\"workspace_roots\":[\"{}\"],\"role\":\"user\",\"content\":\"outside\"}}\n",
+            other.display()
+        ),
+    )
+    .expect("write ag other");
+
+    // Hermes mixed-project SQLite DB
+    create_synthetic_hermes_db(&hermes_db, &allowed, &other);
+
+    let roots = AllowRoots::try_new(&[allowed]).expect("allow roots");
+    let report = discover_sessions(
+        &roots,
+        &DiscoverOptions {
+            claude_dir: None,
+            codex_dir: None,
+            pi_dir: Some(pi_dir),
+            hermes_db: Some(hermes_db),
+            antigravity_dir: Some(ag_dir),
+        },
+    )
+    .expect("discover across all harnesses");
+
+    // Expected matching sessions: 1 Pi + 2 Hermes (allowed-1 & mixed-row-4 have allowed session cwd) + 1 Antigravity = 4
+    let harnesses: Vec<Harness> = report.sessions.iter().map(|s| s.harness).collect();
+    assert!(harnesses.contains(&Harness::Pi));
+    assert!(harnesses.contains(&Harness::Hermes));
+    assert!(harnesses.contains(&Harness::Antigravity));
+    assert_eq!(
+        report
+            .sessions
+            .iter()
+            .filter(|s| s.harness == Harness::Pi)
+            .count(),
+        1
+    );
+    assert_eq!(
+        report
+            .sessions
+            .iter()
+            .filter(|s| s.harness == Harness::Antigravity)
+            .count(),
+        1
+    );
+    assert_eq!(
+        report
+            .sessions
+            .iter()
+            .filter(|s| s.harness == Harness::Hermes)
+            .count(),
+        2
+    );
+    // Skipped: 1 Pi outside + 2 Hermes (other-2 & no-cwd-3) + 1 Antigravity outside = 4
+    assert_eq!(report.skipped_outside_roots, 4);
+}
+
+#[test]
+fn hermes_sqlite_enforces_per_row_isolation_and_prepares_envelope_v1() {
+    let dir = tempdir().expect("tempdir");
+    let allowed = dir.path().join("allowed_repo");
+    let other = dir.path().join("other_repo");
+    let out_dir = dir.path().join("out");
+    let db_path = dir.path().join("hermes.db");
+    fs::create_dir_all(&allowed).expect("mkdir allowed");
+    fs::create_dir_all(&other).expect("mkdir other");
+    create_synthetic_hermes_db(&db_path, &allowed, &other);
+
+    let roots = AllowRoots::try_new(&[allowed]).expect("allow roots");
+
+    // 1. Missing session ID -> InvalidInput
+    let err = extract_hermes_session_jsonl(&db_path, "", &roots).expect_err("empty session id");
+    assert_eq!(err.exit_code(), ExitCode::InvalidInput);
+
+    // 2. Outside-allow-root session -> SafetyBlock
+    let err = extract_hermes_session_jsonl(&db_path, "hermes-other-2", &roots)
+        .expect_err("outside root session must fail closed");
+    assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+
+    // 3. Session with missing cwd -> SafetyBlock
+    let err = extract_hermes_session_jsonl(&db_path, "hermes-no-cwd-3", &roots)
+        .expect_err("missing cwd session must fail closed");
+    assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+
+    // 4. Per-row message cwd outside allow_roots -> SafetyBlock
+    let err = extract_hermes_session_jsonl(&db_path, "hermes-mixed-row-4", &roots)
+        .expect_err("cross-project message row must fail closed");
+    assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+
+    // 5. Allowed session extracts cleanly without leaking unrelated rows/tables
+    let jsonl =
+        extract_hermes_session_jsonl(&db_path, "hermes-allowed-1", &roots).expect("extract");
+    assert!(jsonl.contains("hermes-allowed-1"));
+    assert!(!jsonl.contains("TOP_SECRET_OTHER_PROJECT_PAYLOAD"));
+    assert!(!jsonl.contains("UNRELATED_TABLE_DATA"));
+
+    let redacted = redact_jsonl(
+        &jsonl,
+        &db_path,
+        &roots,
+        &RulesOnlyDetector,
+        RedactOptions {
+            opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+        },
+    )
+    .expect("redact hermes jsonl");
+    assert_eq!(redacted.harness, Harness::Hermes);
+    assert_eq!(redacted.records.len(), 3);
+
+    if probe_gitleaks().available {
+        let pkg = package_envelope_v1(
+            &redacted,
+            &out_dir,
+            PackageOptions {
+                emit_atif: false,
+                ..Default::default()
+            },
+        )
+        .expect("package hermes envelope-v1");
+        assert_eq!(pkg.primary_harness, "hermes");
+        assert_eq!(pkg.gitleaks.finding_count, 0);
+    }
+}
+
+#[test]
+fn workspace_auto_gitignore_guards_and_incremental_loop() {
+    let dir = tempdir().expect("tempdir");
+
+    // 1. Refuses git repository root (contains .git)
+    let fake_repo = dir.path().join("fake_repo");
+    fs::create_dir_all(fake_repo.join(".git")).expect("mkdir .git");
+    let err = ensure_workspace_gitignore(&fake_repo).expect_err("must refuse git repo root");
+    assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+
+    // 2. Refuses symlinked workspace directory
+    #[cfg(unix)]
+    {
+        let target_dir = dir.path().join("real_ws");
+        fs::create_dir_all(&target_dir).expect("mkdir real_ws");
+        let link_dir = dir.path().join("link_ws");
+        std::os::unix::fs::symlink(&target_dir, &link_dir).expect("symlink");
+        let err = ensure_workspace_gitignore(&link_dir).expect_err("must refuse symlink dir");
+        assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+    }
+
+    // 3. Auto-drops `*` .gitignore with 0600 permissions inside workspace dir
+    let ws_root = dir.path().join("workspace");
+    let ws = Workspace::new(&ws_root);
+    let state = ws.ensure_initialized(None).expect("init workspace");
+    assert_eq!(state.format, WORKSPACE_STATE_FORMAT);
+    let gitignore = ws_root.join(".gitignore");
+    assert_eq!(
+        fs::read_to_string(&gitignore).expect("read .gitignore"),
+        "*\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&gitignore).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 4. Record a prepared session whose source still contains an unredacted secret,
+    //    while prepared bytes have the redacted token.
+    let source = dir.path().join("raw-session.jsonl");
+    fs::write(
+        &source,
+        "{\"role\":\"user\",\"content\":\"RAW_UNREDACTED_SECRET_DO_NOT_GREP\"}\n",
+    )
+    .expect("write raw source");
+
+    let prepared_bytes =
+        b"{\"role\":\"user\",\"content\":\"hello [REDACTED:SECRET] acme-project\"}\n";
+    let report_bytes = b"{\"ok\":true}\n";
+    ws.record_prepared(RecordPreparedInput {
+        session_id: "sess-ready-1",
+        agent: "pi",
+        source_path: &source,
+        artifact_bytes: prepared_bytes,
+        report_bytes,
+        event_count: 1,
+        omission_counts: BTreeMap::from([("secret_redacted".to_owned(), 1)]),
+        finding_counts: BTreeMap::new(),
+        project: None,
+    })
+    .expect("record prepared");
+
+    assert!(ws.is_unchanged("sess-ready-1", &source).expect("unchanged"));
+
+    // Mutating source invalidates unchanged fingerprint
+    fs::write(
+        &source,
+        "{\"role\":\"user\",\"content\":\"RAW_UNREDACTED_SECRET_DO_NOT_GREP v2\"}\n",
+    )
+    .expect("mutate source");
+    assert!(!ws.is_unchanged("sess-ready-1", &source).expect("changed"));
+
+    // 5. Grep searches PREPARED bytes ONLY (never opens unredacted source!)
+    let leak_hits = ws
+        .grep_prepared(
+            "RAW_UNREDACTED_SECRET_DO_NOT_GREP",
+            CaseSensitivity::Sensitive,
+        )
+        .expect("grep secret");
+    assert!(
+        leak_hits.is_empty(),
+        "workspace grep must NEVER search unredacted source files"
+    );
+
+    let prepared_hits = ws
+        .grep_prepared("ACME-PROJECT", CaseSensitivity::Insensitive)
+        .expect("grep prepared");
+    assert_eq!(prepared_hits.len(), 1);
+    assert_eq!(prepared_hits[0].session_id, "sess-ready-1");
+
+    // 6. Record a Gitleaks-held session and verify hard refusal on dismissal
+    ws.record_held(RecordHeldInput {
+        session_id: "sess-gl-held",
+        agent: "antigravity",
+        source_path: &source,
+        hold_reasons: vec!["gitleaks_findings_present".to_owned()],
+        hold_origin: HoldOrigin::MandatoryGitleaks,
+        project: None,
+    })
+    .expect("record held");
+
+    let dismiss_err = ws
+        .record_dismissed_finding(
+            "sess-gl-held",
+            DismissalRequest {
+                event_index: 0,
+                category: "human_review",
+                label: "kept-in-clear",
+                mandate: FindingMandate::Optional,
+            },
+        )
+        .expect_err("cannot dismiss on gitleaks-held session");
+    assert_eq!(dismiss_err.exit_code(), ExitCode::SafetyBlock);
+
+    // Also refuse mandatory/gitleaks category even on a ready session
+    let dismiss_secret_err = ws
+        .record_dismissed_finding(
+            "sess-ready-1",
+            DismissalRequest {
+                event_index: 0,
+                category: "gitleaks",
+                label: "attempt-bypass",
+                mandate: FindingMandate::Optional,
+            },
+        )
+        .expect_err("cannot dismiss gitleaks category");
+    assert_eq!(dismiss_secret_err.exit_code(), ExitCode::SafetyBlock);
+
+    // 7. Reject removes staged artifacts and updates status
+    let rejected = ws
+        .reject("sess-ready-1", Some("contains internal codename"))
+        .expect("reject");
+    assert_eq!(rejected.status, SessionStatus::Rejected);
+    assert!(ws.is_rejected("sess-ready-1").expect("is_rejected"));
+    assert!(
+        !ws_root
+            .join("prepared/sess-ready-1.prepared.jsonl")
+            .exists()
+    );
+}
+
+#[test]
+fn review_tui_is_masked_by_default_enforces_amber_warnings_and_refuses_gitleaks_bypass() {
+    let dir = tempdir().expect("tempdir");
+    let ws_root = dir.path().join("workspace");
+    let ws = Workspace::new(&ws_root);
+    let source = dir.path().join("src.jsonl");
+    fs::write(&source, "{}\n").expect("write source");
+
+    let prepared_jsonl = concat!(
+        "{\"type\":\"message\",\"role\":\"user\",\"content\":\"Contact [REDACTED:PII] about ticket 42\"}\n",
+        "{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Plain follow-up line\"}\n"
+    );
+    ws.record_prepared(RecordPreparedInput {
+        session_id: "review-ready",
+        agent: "pi",
+        source_path: &source,
+        artifact_bytes: prepared_jsonl.as_bytes(),
+        report_bytes: b"{}\n",
+        event_count: 2,
+        omission_counts: BTreeMap::from([("pii_redacted".to_owned(), 1)]),
+        finding_counts: BTreeMap::new(),
+        project: None,
+    })
+    .expect("record prepared");
+
+    let mut session = load_review_target("review-ready", &ws_root).expect("load review");
+
+    // 1. Masked by default & honest status text (never "safe" or "clean")
+    assert!(!session.reveal);
+    let (banner, sev) = session.banner();
+    assert_eq!(banner, BANNER_NO_AUTOMATED_FINDINGS);
+    assert_eq!(sev, BannerSeverity::Neutral);
+    let lower = banner.to_ascii_lowercase();
+    assert!(!lower.contains("safe") && !lower.contains("clean"));
+
+    let masked_text = session.render_text(ColorMode::Plain);
+    assert!(masked_text.contains("MASKED (default)"));
+    assert!(masked_text.contains("[MASKED: [REDACTED:PII]"));
+    assert!(!masked_text.contains("about ticket 42"));
+
+    // 2. Render headless with ratatui::backend::TestBackend (masked)
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|f| draw_ui(f, &session))
+        .expect("draw masked ui");
+    let buf_str = format!("{:?}", terminal.backend().buffer());
+    assert!(buf_str.contains("MASKED"));
+
+    // 3. Toggle reveal ('r') shows local context; pressing 'r' again masks it
+    assert_eq!(
+        session.handle_key(ReviewKey::ToggleReveal),
+        ReviewAction::Continue
+    );
+    assert!(session.reveal);
+    let revealed_text = session.render_text(ColorMode::Plain);
+    assert!(revealed_text.contains("about ticket 42"));
+
+    session.handle_key(ReviewKey::ToggleReveal);
+    assert!(!session.reveal);
+
+    // 4. Category filter ('t') cycles All -> Redactions -> Warnings -> All
+    session.handle_key(ReviewKey::CycleFilter);
+    assert_eq!(session.filter_mode, FilterMode::Redactions);
+    assert_eq!(session.visible_indices(), vec![0]);
+
+    session.handle_key(ReviewKey::CycleFilter);
+    assert_eq!(session.filter_mode, FilterMode::Warnings);
+    assert!(session.visible_indices().is_empty());
+
+    session.handle_key(ReviewKey::CycleFilter);
+    assert_eq!(session.filter_mode, FilterMode::All);
+
+    // 5. Non-mandatory dismiss ('d') produces prominent AMBER WARNING kept-in-clear banner
+    session.handle_key(ReviewKey::DismissNonMandatory);
+    let (amber_banner, amber_sev) = session.banner();
+    assert_eq!(amber_banner, BANNER_AMBER_WARNINGS);
+    assert_eq!(amber_sev, BannerSeverity::Amber);
+    assert!(
+        session
+            .amber_callouts()
+            .iter()
+            .any(|c| c.contains("AMBER WARNING") && c.contains("Kept in clear"))
+    );
+
+    terminal
+        .draw(|f| draw_ui(f, &session))
+        .expect("draw amber warning ui");
+
+    // 6. Mandatory Gitleaks hold CANNOT be dismissed or bypassed
+    ws.record_held(RecordHeldInput {
+        session_id: "review-gl-held",
+        agent: "antigravity",
+        source_path: &source,
+        hold_reasons: vec!["gitleaks_findings_present".to_owned()],
+        hold_origin: HoldOrigin::MandatoryGitleaks,
+        project: None,
+    })
+    .expect("record gitleaks hold");
+
+    let mut held_session = load_review_target("review-gl-held", &ws_root).expect("load held");
+    let (gl_banner, gl_sev) = held_session.banner();
+    assert_eq!(gl_banner, BANNER_MANDATORY_GITLEAKS_HOLD);
+    assert_eq!(gl_sev, BannerSeverity::Red);
+    assert!(!held_session.dismiss_selected());
+    assert!(held_session.gitleaks_held);
+    assert!(held_session.dismissed_findings.is_empty());
+    assert!(
+        held_session
+            .status_message
+            .contains("cannot be dismissed or bypassed")
+    );
+
+    terminal
+        .draw(|f| draw_ui(f, &held_session))
+        .expect("draw gitleaks hold ui");
+
+    // 7. Quit key returns ReviewAction::Quit
+    assert_eq!(session.handle_key(ReviewKey::Quit), ReviewAction::Quit);
+}
+
+#[test]
+fn cli_workspace_and_review_subcommands_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_trace-collector");
+    let dir = tempdir().expect("tempdir");
+    let ws_root = dir.path().join("ws");
+    let ws = Workspace::new(&ws_root);
+    let source = dir.path().join("src.jsonl");
+    fs::write(
+        &source,
+        "{\"role\":\"user\",\"content\":\"RAW_SECRET_ONLY_IN_SOURCE\"}\n",
+    )
+    .expect("write source");
+
+    ws.record_prepared(RecordPreparedInput {
+        session_id: "cli-sess-1",
+        agent: "antigravity",
+        source_path: &source,
+        artifact_bytes: b"{\"role\":\"user\",\"content\":\"cleared trace [REDACTED:PII]\"}\n",
+        report_bytes: b"{}\n",
+        event_count: 1,
+        omission_counts: BTreeMap::new(),
+        finding_counts: BTreeMap::new(),
+        project: None,
+    })
+    .expect("record prepared");
+
+    ws.record_held(RecordHeldInput {
+        session_id: "cli-sess-gl",
+        agent: "hermes",
+        source_path: &source,
+        hold_reasons: vec!["gitleaks_findings_present".to_owned()],
+        hold_origin: HoldOrigin::MandatoryGitleaks,
+        project: None,
+    })
+    .expect("record held");
+
+    // 1. workspace list --ready --json
+    let out = Command::new(bin)
+        .args([
+            "workspace",
+            "list",
+            "--ready",
+            "--workspace",
+            ws_root.to_str().expect("utf8 path"),
+            "--json",
+        ])
+        .output()
+        .expect("run workspace list");
+    assert!(out.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse list");
+    assert_eq!(list_json["count"], 1);
+    assert_eq!(list_json["sessions"][0]["session_id"], "cli-sess-1");
+
+    // 2. workspace grep --json (prepared bytes only!)
+    let out = Command::new(bin)
+        .args([
+            "workspace",
+            "grep",
+            "cleared trace",
+            "--workspace",
+            ws_root.to_str().expect("utf8 path"),
+            "--json",
+        ])
+        .output()
+        .expect("run workspace grep");
+    assert!(out.status.success());
+    let grep_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse grep");
+    assert_eq!(grep_json["searched"], "prepared_only");
+    assert_eq!(grep_json["count"], 1);
+
+    // 3. review <ready-id> --json -> exit 0, masked by default, human_review_required: true
+    let out = Command::new(bin)
+        .args([
+            "review",
+            "cli-sess-1",
+            "--workspace",
+            ws_root.to_str().expect("utf8 path"),
+            "--json",
+        ])
+        .output()
+        .expect("run review ready");
+    assert!(out.status.success());
+    let rev_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse review");
+    assert_eq!(rev_json["masked"], true);
+    assert_eq!(rev_json["human_review_required"], true);
+    assert_eq!(rev_json["banner"], BANNER_NO_AUTOMATED_FINDINGS);
+
+    // 4. review <gitleaks-held-id> --json -> exit 2 (SafetyBlock)
+    let out = Command::new(bin)
+        .args([
+            "review",
+            "cli-sess-gl",
+            "--workspace",
+            ws_root.to_str().expect("utf8 path"),
+            "--json",
+        ])
+        .output()
+        .expect("run review held");
+    assert_eq!(out.status.code(), Some(2));
+    let held_json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse held review");
+    assert_eq!(held_json["gitleaks_held"], true);
+    assert_eq!(held_json["banner"], BANNER_MANDATORY_GITLEAKS_HOLD);
+
+    // 5. workspace reject <id> --reason ... --json
+    let out = Command::new(bin)
+        .args([
+            "workspace",
+            "reject",
+            "cli-sess-1",
+            "--reason",
+            "do not share",
+            "--workspace",
+            ws_root.to_str().expect("utf8 path"),
+            "--json",
+        ])
+        .output()
+        .expect("run workspace reject");
+    assert!(out.status.success());
+    let rej_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse reject");
+    assert_eq!(rej_json["status"], "rejected");
+    assert_eq!(rej_json["reason"], "do not share");
+
+    // 6. capabilities --json advertises all 5 harnesses + workspace & review commands
+    let out = Command::new(bin)
+        .args(["capabilities", "--json"])
+        .output()
+        .expect("run capabilities");
+    assert!(out.status.success());
+    let caps: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse caps");
+    let harnesses = caps["supported_harnesses"]
+        .as_array()
+        .expect("harnesses array");
+    assert_eq!(harnesses.len(), 5);
+}

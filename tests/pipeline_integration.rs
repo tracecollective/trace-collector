@@ -1,0 +1,250 @@
+//! End-to-end integration tests for `trace-collector-rs` (running without 542 MB weights
+//! via the `PiiDetector` trait, plus real Gitleaks verification).
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read;
+use tempfile::tempdir;
+use trace_collector::detector::RulesOnlyDetector;
+use trace_collector::envelope::{PackageOptions, package_envelope_v1};
+use trace_collector::error::ExitCode;
+use trace_collector::gitleaks::probe_gitleaks;
+use trace_collector::provenance::AllowRoots;
+use trace_collector::redactor::{OpaqueCiphertextPolicy, RedactOptions, redact_jsonl};
+
+#[test]
+fn prepare_emits_valid_envelope_v1_tar_zst_and_atif_v2() {
+    if !probe_gitleaks().available {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let proj = dir.path().join("demo_repo");
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&proj).expect("mkdir proj");
+    fs::write(proj.join(".tcignore"), "secret_notes.md\n").expect("write .tcignore");
+
+    let trace_path = proj.join("trace.jsonl");
+    let raw = format!(
+        concat!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"{cwd}\"}}}}\n",
+            "{{\"type\":\"response_item\",\"payload\":{{\"role\":\"assistant\",\"name\":\"exec_command\",\"encrypted_content\":\"gAAAAABnOpaqueBlob1234567890\",\"text\":\"Reach alice@example.org with token ghp_abcdefghijklmnopqrstuvwxyz123456\"}}}}\n",
+            "{{\"type\":\"response_item\",\"payload\":{{\"role\":\"tool\",\"file_path\":\"secret_notes.md\",\"content\":\"private ignored contents\"}}}}\n"
+        ),
+        cwd = proj.display()
+    );
+
+    let allow = AllowRoots::try_new(&[proj]).expect("allow roots");
+    let redacted = redact_jsonl(
+        &raw,
+        &trace_path,
+        &allow,
+        &RulesOnlyDetector,
+        RedactOptions {
+            opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+        },
+    )
+    .expect("redact");
+
+    let result = package_envelope_v1(
+        &redacted,
+        &out_dir,
+        PackageOptions {
+            emit_atif: true,
+            ..Default::default()
+        },
+    )
+    .expect("package envelope-v1");
+
+    assert!(result.archive_path.is_file());
+    assert!(result.held_for_review);
+    assert_eq!(result.gitleaks.finding_count, 0);
+    assert_eq!(result.omissions.get("opaque_ciphertext"), Some(&1));
+    assert_eq!(result.omissions.get("ignored_file"), Some(&1));
+    assert_eq!(result.omissions.get("secret_redacted"), Some(&1));
+    assert_eq!(result.omissions.get("pii_redacted"), Some(&1));
+
+    // Verify ATIF v2.0 derivative contains modified_fields.
+    let atif_path = result.atif_path.expect("atif emitted");
+    let atif_content = fs::read_to_string(&atif_path).expect("read atif");
+    let atif_lines: Vec<&str> = atif_content.lines().collect();
+    assert_eq!(atif_lines.len(), 2);
+    let manifest: serde_json::Value =
+        serde_json::from_str(atif_lines[0]).expect("parse atif manifest");
+    assert_eq!(manifest["schema_version"], "2.0");
+    assert_eq!(manifest["type"], "meta.manifest");
+    let traj: serde_json::Value =
+        serde_json::from_str(atif_lines[1]).expect("parse atif trajectory");
+    assert_eq!(traj["type"], "trajectory");
+    assert!(traj["steps"][1]["modified_fields"].is_object());
+    assert_eq!(traj["steps"][1]["actions"][0]["canonical"], "shell_command");
+
+    // Verify .tc.tar.zst decompresses cleanly with zstd and has BagIt layout.
+    let file = File::open(&result.archive_path).expect("open archive");
+    let decoder = zstd::stream::read::Decoder::new(file).expect("zstd decoder");
+    let mut archive = tar::Archive::new(decoder);
+    let mut entries: BTreeMap<String, String> = BTreeMap::new();
+    for entry_res in archive.entries().expect("tar entries") {
+        let mut entry = entry_res.expect("entry");
+        let path = entry.path().expect("path").to_string_lossy().into_owned();
+        let mut body = String::new();
+        entry.read_to_string(&mut body).expect("read entry");
+        entries.insert(path, body);
+    }
+
+    assert!(entries.contains_key("envelope.json"));
+    assert!(entries.contains_key("manifest-sha256.txt"));
+    assert!(entries.contains_key("data/m001-primary.jsonl"));
+    assert!(entries.contains_key("data/derivatives/m001-atif.jsonl"));
+    // Gate 3: Private client-pipeline-manifest MUST NEVER enter the public envelope archive.
+    assert!(
+        !entries.keys().any(|k| k.contains("pipeline-manifest")),
+        "private pipeline manifest must never be inside envelope-v1 archive"
+    );
+
+    // Gate 3: Verify private sidecar exists, is mode 0600, and binds to archive_sha256.
+    assert!(result.pipeline_manifest_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&result.pipeline_manifest_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "private sidecar must be mode 0600");
+    }
+    let pm_val: serde_json::Value =
+        serde_json::from_slice(&fs::read(&result.pipeline_manifest_path).expect("read sidecar"))
+            .expect("parse sidecar");
+    assert_eq!(pm_val["format"], "tc-client-pipeline-manifest/1");
+    assert_eq!(pm_val["pipeline_version"], "tc-multi-approach/2");
+    assert_eq!(pm_val["trust"], "untrusted_client_claim");
+    assert_eq!(pm_val["prepared_artifact_sha256"], result.archive_sha256);
+    assert_eq!(pm_val.as_object().expect("obj").len(), 6);
+    assert_eq!(pm_val["stages"].as_array().expect("stages").len(), 8);
+
+    let primary = &entries["data/m001-primary.jsonl"];
+    assert!(!primary.contains("ghp_"));
+    assert!(!primary.contains("alice@example.org"));
+    assert!(!primary.contains("private ignored contents"));
+    assert!(primary.contains("[OMITTED:opaque_ciphertext]"));
+    assert!(primary.contains("[OMITTED:ignored_file]"));
+}
+
+#[test]
+fn mandatory_gitleaks_fails_closed_and_leaves_zero_output() {
+    if !probe_gitleaks().available {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let proj = dir.path().join("leak_repo");
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&proj).expect("mkdir proj");
+
+    // Construct a RedactedTrace directly containing an unredacted GitHub PAT so we
+    // specifically test package_envelope_v1's mandatory fail-closed Gitleaks gate.
+    let fake_pat = ["ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].concat();
+    let leaked_trace = trace_collector::redactor::RedactedTrace {
+        harness: trace_collector::discover::Harness::ClaudeCode,
+        records: vec![serde_json::json!({
+            "type": "user",
+            "cwd": proj.display().to_string(),
+            "message": { "role": "user", "content": format!("token={fake_pat}") }
+        })],
+        per_record_modifications: vec![BTreeMap::new()],
+        omissions: BTreeMap::new(),
+        held_for_review: false,
+        opaque_ciphertext_policy: OpaqueCiphertextPolicy::Omit,
+        detector_name: "noop-test-detector",
+        scanned_string_leaves: 1,
+    };
+
+    let err = package_envelope_v1(
+        &leaked_trace,
+        &out_dir,
+        PackageOptions {
+            emit_atif: false,
+            ..Default::default()
+        },
+    )
+    .expect_err("mandatory gitleaks must block unredacted secret");
+
+    assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+    let remaining: Vec<_> = fs::read_dir(&out_dir)
+        .expect("read out_dir")
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "failed run must leave zero artifacts in out_dir, found: {remaining:?}"
+    );
+}
+
+#[test]
+fn cli_binary_contracts_and_outside_allow_root_block() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_trace-collector");
+
+    // 1. capabilities --json
+    let out = Command::new(bin)
+        .args(["capabilities", "--json"])
+        .output()
+        .expect("run capabilities");
+    assert!(out.status.success());
+    let caps: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse capabilities");
+    assert_eq!(caps["tool"], "trace-collector");
+    assert_eq!(caps["atif_version"], "2.0");
+
+    // 2. explain safety --json
+    let out = Command::new(bin)
+        .args(["explain", "safety", "--json"])
+        .output()
+        .expect("run explain");
+    assert!(out.status.success());
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse explain");
+    assert_eq!(doc["topic"], "safety");
+
+    // 3. doctor --json
+    let out = Command::new(bin)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor");
+    let doc_rep: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse doctor");
+    assert!(doc_rep["cpu"]["simd_isa"].is_string());
+    assert!(doc_rep["gitleaks"]["available"].is_boolean());
+    assert_eq!(doc_rep["trufflehog"]["pinned_version"], "3.99.9");
+    assert!(doc_rep["trufflehog"]["available"].is_boolean());
+
+    // 4. outside --allow-root is rejected with SafetyBlock (exit code 2)
+    let dir = tempdir().expect("tempdir");
+    let allowed = dir.path().join("allowed");
+    let outside = dir.path().join("outside");
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&allowed).expect("mkdir");
+    fs::create_dir_all(&outside).expect("mkdir");
+    let trace_path = outside.join("other.jsonl");
+    fs::write(
+        &trace_path,
+        format!(
+            "{{\"type\":\"user\",\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n",
+            outside.display()
+        ),
+    )
+    .expect("write trace");
+
+    let res = redact_jsonl(
+        &fs::read_to_string(&trace_path).expect("read"),
+        &trace_path,
+        &AllowRoots::try_new(&[allowed]).expect("allow"),
+        &RulesOnlyDetector,
+        RedactOptions {
+            opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+        },
+    )
+    .expect_err("must reject session outside allow_root");
+    assert_eq!(res.exit_code(), ExitCode::SafetyBlock);
+    assert!(!out_dir.exists());
+}

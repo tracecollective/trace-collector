@@ -1,0 +1,6 @@
+/target/
+.tc-workspace/
+*.tc.tar.zst
+*.pipeline-manifest.json
+*.atif.jsonl
+.DS_Store

@@ -1,0 +1,498 @@
+//! Binary entrypoint for `trace-collector`.
+
+use clap::Parser;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::IsTerminal;
+use std::process::ExitCode as StdExitCode;
+use std::sync::Arc;
+use trace_collector::cli::{Cli, Command, WorkspaceCommand};
+use trace_collector::detector::{Eg2CpuDetector, resolve_model_dir};
+use trace_collector::discover::{DiscoverOptions, discover_sessions, format_discovery_table};
+use trace_collector::doctor::{format_human_table, run_doctor};
+use trace_collector::envelope::{PackageOptions, package_envelope_v1};
+use trace_collector::error::{CollectorError, ExitCode};
+use trace_collector::explain::{capabilities, format_explain, get_explain};
+use trace_collector::harnesses::hermes::{extract_hermes_session_jsonl, is_sqlite_source};
+use trace_collector::http_transport::{HttpTransport, ReqwestTransport, read_private_token_file};
+use trace_collector::provenance::AllowRoots;
+use trace_collector::redactor::{RedactOptions, redact_jsonl};
+use trace_collector::review_tui::{ColorMode, ReviewOutputMode, load_review_target, run_review};
+use trace_collector::submit::{
+    HfSubmitTarget, SubmitMode, SubmitRequest, TargetSelection, TcSubmitTarget, execute_submit,
+    format_submit_human,
+};
+use trace_collector::upload_hf::{HfTarget, HfUploadConfig};
+use trace_collector::upload_tc::TcUploadConfig;
+use trace_collector::workspace::{
+    CaseSensitivity, HoldOrigin, RecordHeldInput, RecordPreparedInput, SessionStatus, Workspace,
+    derive_session_id, format_grep_table, format_sessions_table,
+};
+
+fn main() -> StdExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => code.into_process_code(),
+        Err(err) => {
+            eprintln!("error: {err}");
+            err.exit_code().into_process_code()
+        }
+    }
+}
+
+fn should_use_color(no_color_flag: bool) -> ColorMode {
+    if no_color_flag
+        || !std::io::stdout().is_terminal()
+        || std::env::var_os("NO_COLOR").is_some()
+        || std::env::var_os("CI").is_some()
+        || std::env::var("TERM").ok().as_deref() == Some("dumb")
+    {
+        ColorMode::Plain
+    } else {
+        ColorMode::Ansi
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
+    let color_mode = should_use_color(cli.no_color);
+    match cli.command {
+        Command::Doctor { json, model_dir } => {
+            let report = run_doctor(model_dir.as_deref());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_human_table(&report));
+            }
+            if report.ready {
+                Ok(ExitCode::Success)
+            } else {
+                Ok(ExitCode::Environment)
+            }
+        }
+        Command::Explain { topic, json } => {
+            let doc = get_explain(topic);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&doc)?);
+            } else {
+                print!("{}", format_explain(&doc));
+            }
+            Ok(ExitCode::Success)
+        }
+        Command::Capabilities { json: _ } => {
+            let caps = capabilities();
+            println!("{}", serde_json::to_string_pretty(&caps)?);
+            Ok(ExitCode::Success)
+        }
+        Command::Discover {
+            allow_roots,
+            claude_dir,
+            codex_dir,
+            pi_dir,
+            hermes_db,
+            antigravity_dir,
+            json,
+        } => {
+            let roots = AllowRoots::try_new(&allow_roots)?;
+            let opts = DiscoverOptions::with_defaults(
+                claude_dir,
+                codex_dir,
+                pi_dir,
+                hermes_db,
+                antigravity_dir,
+            );
+            let report = discover_sessions(&roots, &opts)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_discovery_table(&report));
+            }
+            Ok(ExitCode::Success)
+        }
+        Command::Prepare {
+            source,
+            allow_roots,
+            out,
+            session,
+            workspace,
+            opaque_ciphertext,
+            credential_profile,
+            atif,
+            model_dir,
+            json,
+        } => {
+            let roots = AllowRoots::try_new(&allow_roots)?;
+            let raw_jsonl = if is_sqlite_source(&source) {
+                let sid = session.as_deref().unwrap_or("");
+                extract_hermes_session_jsonl(&source, sid, &roots)?
+            } else {
+                fs::read_to_string(&source).map_err(|e| CollectorError::io(&source, e))?
+            };
+
+            let resolved_model_dir = resolve_model_dir(model_dir.as_deref()).ok_or_else(|| {
+                CollectorError::Environment {
+                    message: "egemma-pii-secrets model weights not found".to_owned(),
+                    hint: "pass --model-dir <dir> or set TC_MODEL_DIR (run `trace-collector doctor` to inspect)".to_owned(),
+                }
+            })?;
+            let detector = Eg2CpuDetector::load(&resolved_model_dir)?;
+
+            let redacted = redact_jsonl(
+                &raw_jsonl,
+                &source,
+                &roots,
+                &detector,
+                RedactOptions { opaque_ciphertext },
+            )?;
+
+            let package_res = package_envelope_v1(
+                &redacted,
+                &out,
+                PackageOptions {
+                    emit_atif: atif,
+                    credential_profile,
+                },
+            );
+
+            // If --workspace is provided, record ready or held status atomically.
+            if let Some(ws_dir) = &workspace {
+                let ws = Workspace::new(ws_dir);
+                let sid = derive_session_id(redacted.harness.as_str(), &source, session.as_deref());
+                let project_root = roots.paths().into_iter().next();
+                match &package_res {
+                    Ok(res) => {
+                        let mut prepared_jsonl = Vec::new();
+                        for rec in &redacted.records {
+                            serde_json::to_writer(&mut prepared_jsonl, rec)?;
+                            prepared_jsonl.push(b'\n');
+                        }
+                        let report_bytes = serde_json::to_vec_pretty(res)?;
+                        if res.held_for_review {
+                            ws.record_held(RecordHeldInput {
+                                session_id: &sid,
+                                agent: redacted.harness.as_str(),
+                                source_path: &source,
+                                hold_reasons: vec!["ignored_file_reference_omitted".to_owned()],
+                                hold_origin: HoldOrigin::Review,
+                                project: project_root,
+                            })?;
+                        } else {
+                            ws.record_prepared(RecordPreparedInput {
+                                session_id: &sid,
+                                agent: redacted.harness.as_str(),
+                                source_path: &source,
+                                artifact_bytes: &prepared_jsonl,
+                                report_bytes: &report_bytes,
+                                event_count: redacted.records.len(),
+                                omission_counts: res.omissions.clone(),
+                                finding_counts: BTreeMap::new(),
+                                project: project_root,
+                            })?;
+                        }
+                    }
+                    Err(CollectorError::SafetyBlock { code, message, .. }) => {
+                        let origin = if code.contains("gitleaks") {
+                            HoldOrigin::MandatoryGitleaks
+                        } else {
+                            HoldOrigin::Review
+                        };
+                        let _ = ws.record_held(RecordHeldInput {
+                            session_id: &sid,
+                            agent: redacted.harness.as_str(),
+                            source_path: &source,
+                            hold_reasons: vec![format!("{code}: {message}")],
+                            hold_origin: origin,
+                            project: project_root,
+                        });
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            let result = package_res?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!("Prepared envelope-v1: {}", result.envelope_id);
+                println!(
+                    "  Archive:     {} ({} bytes)",
+                    result.archive_path.display(),
+                    result.archive_bytes
+                );
+                if let Some(atif_p) = &result.atif_path {
+                    println!("  ATIF v2.0:   {}", atif_p.display());
+                }
+                println!(
+                    "  Harness:     {} ({} records)",
+                    result.primary_harness, result.record_count
+                );
+                println!("  Detector:    {}", result.detector);
+                println!(
+                    "  Gitleaks:    PASS (0 findings, v{})",
+                    result.gitleaks.version
+                );
+                println!(
+                    "  TruffleHog:  {:?} ({})",
+                    result.trufflehog.status, result.trufflehog.detail
+                );
+                if result.held_for_review {
+                    println!("  Review note: HELD FOR REVIEW (ignored-file reference omitted)");
+                }
+            }
+            Ok(ExitCode::Success)
+        }
+        Command::Submit {
+            envelope,
+            targets,
+            dry_run,
+            credential_profile,
+            workspace,
+            tc_server,
+            tc_token_file,
+            allow_tc_upload,
+            tc_pipeline_manifest,
+            hf_target,
+            hf_hub_origin,
+            hf_token_file,
+            hf_use_env_token,
+            allow_hf_upload,
+            hf_visibility,
+            allow_public_hf,
+            hf_create_pr,
+            hf_revision,
+            hf_derivative_format,
+            json,
+        } => {
+            let (run_tc, run_hf) = TargetSelection::resolve(&targets);
+            let mode = if dry_run {
+                SubmitMode::DryRun
+            } else {
+                SubmitMode::Live
+            };
+
+            let tc_target = if run_tc {
+                let bearer_token = if mode == SubmitMode::Live {
+                    match &tc_token_file {
+                        Some(path) => Some(read_private_token_file(path, "Trace Collective")?),
+                        None => None,
+                    }
+                } else {
+                    // --dry-run strictly never reads credentials.
+                    None
+                };
+                let manifest = match &tc_pipeline_manifest {
+                    Some(path) => {
+                        let bytes = fs::read(path).map_err(|e| CollectorError::io(path, e))?;
+                        Some(serde_json::from_slice(&bytes)?)
+                    }
+                    None => None,
+                };
+                Some(TcSubmitTarget {
+                    config: TcUploadConfig::new(tc_server, &workspace),
+                    allow_tc_upload,
+                    bearer_token,
+                    client_pipeline_manifest: manifest,
+                })
+            } else {
+                None
+            };
+
+            let hf_submit = if run_hf {
+                let raw_target = hf_target.ok_or_else(|| CollectorError::InvalidInput {
+                    message: "`--hf-target` is required when targeting Hugging Face".to_owned(),
+                    hint: "pass `--hf-target hf://buckets/<owner>/<bucket>` or `--hf-target hf://datasets/<owner>/<repo>`".to_owned(),
+                })?;
+                let parsed_target: HfTarget = raw_target.parse()?;
+                let mut hf_cfg = HfUploadConfig::new(parsed_target);
+                hf_cfg.hub_origin = hf_hub_origin;
+                hf_cfg.visibility = hf_visibility;
+                hf_cfg.allow_hf_upload = allow_hf_upload;
+                hf_cfg.allow_public_hf = allow_public_hf;
+                hf_cfg.create_pr = hf_create_pr;
+                hf_cfg.revision = hf_revision;
+                hf_cfg.derivative_format = hf_derivative_format;
+                hf_cfg.credential_profile = credential_profile;
+
+                let hf_token = if mode == SubmitMode::Live {
+                    if let Some(path) = &hf_token_file {
+                        Some(read_private_token_file(path, "Hugging Face")?)
+                    } else if hf_use_env_token {
+                        env::var("HF_TOKEN")
+                            .ok()
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    }
+                } else {
+                    // --dry-run strictly never reads credentials.
+                    None
+                };
+
+                Some(HfSubmitTarget {
+                    config: hf_cfg,
+                    hf_token,
+                })
+            } else {
+                None
+            };
+
+            let request = SubmitRequest {
+                archive_path: envelope,
+                workspace_dir: workspace,
+                mode,
+                credential_profile,
+                tc: tc_target,
+                hf: hf_submit,
+            };
+
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| CollectorError::Network {
+                    code: "tokio_runtime_init_failed",
+                    message: format!("failed to start async runtime: {e}"),
+                    hint: "retry `submit`".to_owned(),
+                })?;
+
+            let live_transport: Option<Arc<dyn HttpTransport>> = if mode == SubmitMode::Live {
+                Some(Arc::new(ReqwestTransport::try_new()?))
+            } else {
+                None
+            };
+            let tc_transport = if run_tc { live_transport.clone() } else { None };
+            let hf_transport = if run_hf { live_transport } else { None };
+
+            let (code, report) =
+                runtime.block_on(execute_submit(&request, tc_transport, hf_transport))?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_submit_human(&report));
+            }
+            Ok(code)
+        }
+        Command::Workspace { action } => run_workspace(action),
+        Command::Review {
+            target,
+            workspace,
+            non_interactive,
+            json,
+        } => {
+            let mut session = load_review_target(&target, &workspace)?;
+            let mode = if json {
+                ReviewOutputMode::Json
+            } else if non_interactive {
+                ReviewOutputMode::NonInteractiveText
+            } else {
+                ReviewOutputMode::InteractiveTty
+            };
+            let (output, code) = run_review(&mut session, mode, color_mode)?;
+            if let Some(text) = output {
+                print!("{text}");
+                if !text.ends_with('\n') {
+                    println!();
+                }
+            }
+            Ok(code)
+        }
+    }
+}
+
+fn run_workspace(action: WorkspaceCommand) -> Result<ExitCode, CollectorError> {
+    match action {
+        WorkspaceCommand::List {
+            ready,
+            held,
+            rejected,
+            workspace,
+            json,
+        } => {
+            let mut statuses = Vec::new();
+            if ready {
+                statuses.push(SessionStatus::Ready);
+            }
+            if held {
+                statuses.push(SessionStatus::Held);
+            }
+            if rejected {
+                statuses.push(SessionStatus::Rejected);
+            }
+            let ws = Workspace::new(&workspace);
+            let filter = if statuses.is_empty() {
+                None
+            } else {
+                Some(statuses.as_slice())
+            };
+            let items = ws.list_sessions(filter)?;
+            if json {
+                let payload = json!({
+                    "workspace": ws.root().display().to_string(),
+                    "count": items.len(),
+                    "sessions": items,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                print!("{}", format_sessions_table(&items));
+            }
+            Ok(ExitCode::Success)
+        }
+        WorkspaceCommand::Grep {
+            pattern,
+            ignore_case,
+            workspace,
+            json,
+        } => {
+            let ws = Workspace::new(&workspace);
+            let sensitivity = if ignore_case {
+                CaseSensitivity::Insensitive
+            } else {
+                CaseSensitivity::Sensitive
+            };
+            let matches = ws.grep_prepared(&pattern, sensitivity)?;
+            if json {
+                let payload = json!({
+                    "pattern": pattern,
+                    "searched": "prepared_only",
+                    "count": matches.len(),
+                    "matches": matches,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                print!("{}", format_grep_table(&matches));
+            }
+            Ok(ExitCode::Success)
+        }
+        WorkspaceCommand::Reject {
+            session_id,
+            reason,
+            workspace,
+            json,
+        } => {
+            let ws = Workspace::new(&workspace);
+            let record = ws.reject(&session_id, reason.as_deref())?;
+            if json {
+                let payload = json!({
+                    "status": "rejected",
+                    "session_id": record.session_id,
+                    "reason": record.reject_reason,
+                    "uploaded": false,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                let suffix = match &record.reject_reason {
+                    Some(r) => format!(" ({r})"),
+                    None => String::new(),
+                };
+                println!(
+                    "Rejected session {}{suffix}. Staged artifacts removed.",
+                    record.session_id
+                );
+            }
+            Ok(ExitCode::Success)
+        }
+    }
+}

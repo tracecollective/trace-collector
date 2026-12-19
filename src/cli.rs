@@ -1,0 +1,319 @@
+//! CLI definition (`clap`) following Agent Ergonomics principles:
+//! - Structured `--json` on every command; stdout = data, stderr = diagnostics.
+//! - Documented exit codes in `--help` and `capabilities --json`.
+//! - No `--skip-gitleaks` flag; mandatory fail-closed secret scanning.
+
+use crate::explain::ExplainTopic;
+use crate::redactor::OpaqueCiphertextPolicy;
+use crate::submit::TargetSelection;
+use crate::trufflehog::CredentialProfile;
+use crate::upload_hf::{
+    DEFAULT_HF_HUB_ORIGIN, DEFAULT_HF_REVISION, HfDerivativeFormat, HfVisibility,
+};
+use crate::upload_tc::DEFAULT_TC_SERVER_ORIGIN;
+use crate::workspace::DEFAULT_WORKSPACE;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+/// Offline-first CLI for Trace Collective's local privacy, review, and
+/// donation pipeline (`eg2cpu` INT8-G64 + deterministic rules + mandatory Gitleaks).
+#[derive(Debug, Parser)]
+#[command(
+    name = "trace-collector",
+    version,
+    about = "Offline-first coding-agent trace redaction, envelope-v1 packager & multi-target uploader",
+    long_about = "Offline-first coding-agent trace redaction, envelope-v1 packager & multi-target uploader.\n\n\
+                  Exit codes:\n  \
+                  0  Success\n  \
+                  1  Invalid CLI input or malformed JSONL/envelope\n  \
+                  2  Safety/privacy block (Gitleaks/TruffleHog/consent/allow-root)\n  \
+                  3  Environment error (missing Gitleaks/TruffleHog binary or model weights)\n  \
+                  4  Filesystem or archive packaging error\n  \
+                  5  Network or remote delivery failure\n  \
+                  6  Multi-target partial success (at least one target succeeded, another failed)"
+)]
+pub struct Cli {
+    /// Disable ANSI styling (also honored via NO_COLOR, CI, TERM=dumb, or non-TTY).
+    #[arg(long, global = true)]
+    pub no_color: bool,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Top-level subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Read-only environment readiness check (Gitleaks, TruffleHog, egemma-pii-secrets weights, CPU SIMD).
+    Doctor {
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+
+        /// Explicit path to `nekomimi-llc/egemma-pii-secrets` weights directory.
+        #[arg(long, env = "TC_MODEL_DIR")]
+        model_dir: Option<PathBuf>,
+    },
+
+    /// Concise agent-readable handbook for safety, privacy, targets, and workflow.
+    Explain {
+        /// Topic to explain (`overview`, `safety`, `targets`, `privacy`).
+        #[arg(value_enum, default_value_t = ExplainTopic::Overview)]
+        topic: ExplainTopic,
+
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print machine-readable CLI contract (commands, exit codes, safety invariants).
+    Capabilities {
+        /// Emit machine-readable JSON to stdout (default when piped or requested).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Metadata-only discovery of Claude Code, Codex, Pi, Hermes SQLite, and Antigravity sessions strictly inside --allow-root.
+    Discover {
+        /// Allowed project root directory (repeatable; strictly enforced).
+        #[arg(long = "allow-root", required = true)]
+        allow_roots: Vec<PathBuf>,
+
+        /// Override Claude Code projects directory (default: ~/.claude/projects).
+        #[arg(long)]
+        claude_dir: Option<PathBuf>,
+
+        /// Override Codex sessions directory (default: ~/.codex/sessions).
+        #[arg(long)]
+        codex_dir: Option<PathBuf>,
+
+        /// Override Pi sessions directory (default: ~/.pi/agent/sessions).
+        #[arg(long)]
+        pi_dir: Option<PathBuf>,
+
+        /// Override Hermes SQLite database path (default: ~/.hermes/state.db).
+        #[arg(long)]
+        hermes_db: Option<PathBuf>,
+
+        /// Override Antigravity brain directory (default: ~/.gemini/antigravity-cli/brain).
+        #[arg(long)]
+        antigravity_dir: Option<PathBuf>,
+
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Redact, verify with mandatory Gitleaks (+ optional standard TruffleHog), and package into envelope-v1 (.tc.tar.zst).
+    Prepare {
+        /// Input JSONL trace file (Claude Code, Codex, Pi, Antigravity) or Hermes SQLite DB.
+        #[arg(long)]
+        source: PathBuf,
+
+        /// Allowed project root directory (repeatable; strictly enforced).
+        #[arg(long = "allow-root", required = true)]
+        allow_roots: Vec<PathBuf>,
+
+        /// Destination directory for atomic artifact materialization.
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Explicit session ID (required for Hermes SQLite sources; optional for JSONL).
+        #[arg(long)]
+        session: Option<String>,
+
+        /// Optional local workspace directory to record incremental session state (`workspace-state/v1`).
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+
+        /// Handling of encrypted reasoning / opaque ciphertext blobs (`omit` or `retain`).
+        #[arg(long, value_enum, default_value_t = OpaqueCiphertextPolicy::Omit)]
+        opaque_ciphertext: OpaqueCiphertextPolicy,
+
+        /// Credential scanning profile (`core` = mandatory Gitleaks; `standard` = Gitleaks + pinned TruffleHog).
+        #[arg(long, value_enum, default_value_t = CredentialProfile::Core)]
+        credential_profile: CredentialProfile,
+
+        /// Also emit an ATIF v2.0 `.atif.jsonl` derivative with `modified_fields` metadata.
+        #[arg(long)]
+        atif: bool,
+
+        /// Explicit path to `nekomimi-llc/egemma-pii-secrets` weights directory.
+        #[arg(long, env = "TC_MODEL_DIR")]
+        model_dir: Option<PathBuf>,
+
+        /// Emit machine-readable JSON summary to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Deliver a frozen envelope-v1 (.tc.tar.zst) to Trace Collective, Hugging Face, or both.
+    Submit {
+        /// Path to the frozen `.tc.tar.zst` envelope-v1 archive.
+        #[arg(long)]
+        envelope: PathBuf,
+
+        /// Independent destination(s): `tc`, `hf`, or `both` (repeatable).
+        #[arg(long = "target", value_enum, default_values_t = vec![TargetSelection::Tc])]
+        targets: Vec<TargetSelection>,
+
+        /// Validate envelope + mandatory Gitleaks and print exact outgoing summary without uploading or reading credentials.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Credential scanning profile (`core` = mandatory Gitleaks; `standard` = Gitleaks + pinned TruffleHog).
+        #[arg(long, value_enum, default_value_t = CredentialProfile::Core)]
+        credential_profile: CredentialProfile,
+
+        /// Local workspace directory for mode-0600 upload resume state and `deliveries.json`.
+        #[arg(long, default_value = DEFAULT_WORKSPACE)]
+        workspace: PathBuf,
+
+        /// Trace Collective server origin (used when targeting `tc` or `both`).
+        #[arg(long, default_value = DEFAULT_TC_SERVER_ORIGIN)]
+        tc_server: String,
+
+        /// Path to private mode-0600 Trace Collective contributor bearer token file.
+        #[arg(long)]
+        tc_token_file: Option<PathBuf>,
+
+        /// Explicit consent to upload to Trace Collective (required for live TC upload).
+        #[arg(long)]
+        allow_tc_upload: bool,
+
+        /// Optional private `tc-client-pipeline-manifest/1` JSON sidecar (sent ONLY to TC, never to HF).
+        #[arg(long)]
+        tc_pipeline_manifest: Option<PathBuf>,
+
+        /// Hugging Face target URI (`hf://buckets/<owner>/<bucket>[/<prefix>]` or `hf://datasets/<owner>/<repo>[/<prefix>]`).
+        #[arg(long)]
+        hf_target: Option<String>,
+
+        /// Hugging Face Hub API origin override.
+        #[arg(long, default_value = DEFAULT_HF_HUB_ORIGIN)]
+        hf_hub_origin: String,
+
+        /// Path to private mode-0600 Hugging Face token file (never falls back to env unless `--hf-use-env-token` is passed).
+        #[arg(long)]
+        hf_token_file: Option<PathBuf>,
+
+        /// Explicitly opt in to reading `HF_TOKEN` from environment instead of `--hf-token-file`.
+        #[arg(long)]
+        hf_use_env_token: bool,
+
+        /// Explicit consent to upload to Hugging Face (required for live HF upload).
+        #[arg(long)]
+        allow_hf_upload: bool,
+
+        /// Visibility when creating a new HF bucket or dataset (defaults to `private`).
+        #[arg(long, value_enum, default_value_t = HfVisibility::Private)]
+        hf_visibility: HfVisibility,
+
+        /// Explicit consent required to upload to or create a public HF bucket/dataset.
+        #[arg(long)]
+        allow_public_hf: bool,
+
+        /// Open a Pull Request instead of committing directly on HF Datasets.
+        #[arg(long)]
+        hf_create_pr: bool,
+
+        /// Target Git revision for HF Datasets commits.
+        #[arg(long, default_value = DEFAULT_HF_REVISION)]
+        hf_revision: String,
+
+        /// Derivative format for non-native HF harnesses (`auto`, `sts`, or `pi`).
+        #[arg(long, value_enum, default_value_t = HfDerivativeFormat::Auto)]
+        hf_derivative_format: HfDerivativeFormat,
+
+        /// Emit machine-readable JSON summary to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect, search (prepared bytes only), and curate sessions in a local workspace.
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceCommand,
+    },
+
+    /// Recall-first, masked-by-default interactive review TUI (with non-TTY and --json fallbacks).
+    Review {
+        /// Prepared trace file, workspace directory, or workspace session ID.
+        target: String,
+
+        /// Local workspace directory (default: .local/workspace).
+        #[arg(long, default_value = DEFAULT_WORKSPACE)]
+        workspace: PathBuf,
+
+        /// Force non-interactive text output even on a TTY.
+        #[arg(long)]
+        non_interactive: bool,
+
+        /// Emit machine-readable JSON (masked by default) to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands under `trace-collector workspace`.
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceCommand {
+    /// List sessions tracked in the local workspace.
+    List {
+        /// Show ready sessions.
+        #[arg(long)]
+        ready: bool,
+
+        /// Show held sessions.
+        #[arg(long)]
+        held: bool,
+
+        /// Show rejected sessions.
+        #[arg(long)]
+        rejected: bool,
+
+        /// Local workspace directory (default: .local/workspace).
+        #[arg(long, default_value = DEFAULT_WORKSPACE)]
+        workspace: PathBuf,
+
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Search prepared trace bytes ONLY (never unredacted source files).
+    Grep {
+        /// Regular expression pattern to search inside prepared bytes.
+        pattern: String,
+
+        /// Case-insensitive search.
+        #[arg(short = 'i', long)]
+        ignore_case: bool,
+
+        /// Local workspace directory (default: .local/workspace).
+        #[arg(long, default_value = DEFAULT_WORKSPACE)]
+        workspace: PathBuf,
+
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Permanently mark a session rejected and remove staged prepared artifacts.
+    Reject {
+        /// Session ID to permanently exclude.
+        session_id: String,
+
+        /// Optional local reason for rejecting this session.
+        #[arg(long)]
+        reason: Option<String>,
+
+        /// Local workspace directory (default: .local/workspace).
+        #[arg(long, default_value = DEFAULT_WORKSPACE)]
+        workspace: PathBuf,
+
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+}
