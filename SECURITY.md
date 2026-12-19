@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-Please report security vulnerabilities or privacy-redaction bypasses responsibly to **security@tracecollective.org** rather than opening a public GitHub issue with live exploit details or real sensitive trace data.
+Please report security vulnerabilities or privacy-redaction bypasses privately via [GitHub Private Vulnerability Reporting](https://github.com/tracecollective/trace-collector/security/advisories/new) or by emailing **security@tracecollective.org** rather than opening a public GitHub issue with live exploit details or real sensitive trace data.
 
 ## Core Security Invariants
 

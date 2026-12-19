@@ -159,8 +159,8 @@ jobs:
             packaging/homebrew/trace-collector.rb > tap/Formula/trace-collector.rb
 
           cd tap
-          git config user.name "tracecollective-bot"
-          git config user.email "bot@tracecollective.org"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Formula/trace-collector.rb
           if git diff --cached --quiet; then
             echo "Homebrew formula already up to date."
