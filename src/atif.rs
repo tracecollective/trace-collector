@@ -116,6 +116,15 @@ fn infer_role(rec: &Value) -> String {
     if let Some(r) = rec.pointer("/payload/role").and_then(Value::as_str) {
         return r.to_owned();
     }
+    if let Some(pt) = rec.pointer("/payload/type").and_then(Value::as_str) {
+        match pt {
+            "user_message" => return "user".to_owned(),
+            "agent_message" | "agent_reasoning" | "reasoning" | "function_call"
+            | "custom_tool_call" => return "assistant".to_owned(),
+            "function_call_output" | "custom_tool_call_output" => return "tool".to_owned(),
+            _ => {}
+        }
+    }
     if let Some(t) = rec.get("type").and_then(Value::as_str) {
         return match t {
             "user" => "user",
@@ -129,10 +138,16 @@ fn infer_role(rec: &Value) -> String {
 }
 
 fn extract_preview_text(rec: &Value) -> Option<String> {
+    // 1. Direct string fields (Claude Code, Codex event_msg/function_call/output, Antigravity, etc.)
     for ptr in [
         "/message/content",
         "/payload/text",
+        "/payload/message",
         "/payload/content",
+        "/payload/arguments",
+        "/payload/output",
+        "/payload/input",
+        "/payload/encrypted_content",
         "/content",
         "/text",
     ] {
@@ -142,7 +157,67 @@ fn extract_preview_text(rec: &Value) -> Option<String> {
             return Some(s.to_owned());
         }
     }
+
+    // 2. Structured array-of-blocks fields (Codex response_item message.content / reasoning.summary,
+    //    Anthropic/Claude Code message.content blocks, etc.)
+    for ptr in [
+        "/payload/content",
+        "/payload/summary",
+        "/payload/output",
+        "/message/content",
+        "/content",
+    ] {
+        if let Some(arr) = rec.pointer(ptr).and_then(Value::as_array) {
+            let mut parts = Vec::new();
+            for item in arr {
+                extract_block_text(item, &mut parts);
+            }
+            if !parts.is_empty() {
+                return Some(parts.join("\n"));
+            }
+        }
+    }
+
     None
+}
+
+fn extract_block_text(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) if !s.is_empty() => out.push(s.clone()),
+        Value::Object(map) => {
+            for key in ["text", "content", "output", "input", "arguments", "message"] {
+                match map.get(key) {
+                    Some(Value::String(s)) if !s.is_empty() => out.push(s.clone()),
+                    Some(Value::Array(items)) => {
+                        for sub in items {
+                            extract_block_text(sub, out);
+                        }
+                    }
+                    Some(Value::Object(obj)) => {
+                        if let Ok(serialized) = serde_json::to_string(obj)
+                            && !serialized.is_empty()
+                        {
+                            out.push(serialized);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(Value::String(url)) = map.get("image_url")
+                && !url.is_empty()
+            {
+                out.push(url.clone());
+            } else if let Some(url) = map
+                .get("image_url")
+                .and_then(|v| v.get("url"))
+                .and_then(Value::as_str)
+                && !url.is_empty()
+            {
+                out.push(url.to_owned());
+            }
+        }
+        _ => {}
+    }
 }
 
 fn extract_actions(rec: &Value) -> Vec<AtifAction> {
@@ -153,6 +228,20 @@ fn extract_actions(rec: &Value) -> Vec<AtifAction> {
                 tool_name: name.to_owned(),
                 canonical: canonical_action_kind(name),
             });
+        }
+    }
+    for ptr in ["/message/content", "/payload/content", "/content"] {
+        if let Some(arr) = rec.pointer(ptr).and_then(Value::as_array) {
+            for item in arr {
+                if item.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let Some(name) = item.get("name").and_then(Value::as_str)
+                {
+                    actions.push(AtifAction {
+                        tool_name: name.to_owned(),
+                        canonical: canonical_action_kind(name),
+                    });
+                }
+            }
         }
     }
     actions
@@ -167,5 +256,115 @@ fn canonical_action_kind(tool_name: &str) -> Option<&'static str> {
         "write" | "write_file" | "edit" | "edit_file" | "apply_patch" => Some("file_write"),
         "grep" | "glob" | "search" => Some("code_search"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detector::RulesOnlyDetector;
+    use crate::provenance::AllowRoots;
+    use crate::redactor::{OpaqueCiphertextPolicy, RedactOptions, redact_jsonl};
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn codex_atif_export_preserves_redacted_content_and_modified_fields() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).expect("mkdir");
+        let trace_path = root.join("rollout.jsonl");
+
+        let synthetic_token = format!("{}_{}", "ghp", "abcdefghijklmnopqrstuvwxyz123456");
+        let lines = [
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "cwd": root.display().to_string() }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        { "type": "input_text", "text": "Please email alice@example.org" }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "arguments": format!("{{\"cmd\":\"echo {synthetic_token}\"}}")
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "output": "Reachable at 198.51.100.42"
+                }
+            }),
+            serde_json::json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "user_message",
+                    "message": "Call 555-867-5309"
+                }
+            }),
+        ];
+        let raw = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+
+        let allow = AllowRoots::try_new(&[root]).expect("allow");
+        let redacted = redact_jsonl(
+            &raw,
+            &trace_path,
+            &allow,
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("redact codex");
+
+        let atif = render_atif_v2_jsonl(&redacted, "env-codex-test").expect("render atif");
+        let mut atif_lines = atif.lines();
+        let _manifest: Value =
+            serde_json::from_str(atif_lines.next().expect("manifest")).expect("parse manifest");
+        let traj: Value =
+            serde_json::from_str(atif_lines.next().expect("trajectory")).expect("parse traj");
+        let steps = traj["steps"].as_array().expect("steps array");
+
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[1]["role"], "user");
+        assert_eq!(steps[1]["content"], "Please email [REDACTED:EMAIL]");
+        assert!(steps[1]["modified_fields"].is_object());
+        assert!(
+            !steps[1]["modified_fields"]
+                .as_object()
+                .expect("modified_fields obj")
+                .is_empty()
+        );
+
+        assert_eq!(steps[2]["role"], "assistant");
+        assert!(
+            steps[2]["content"]
+                .as_str()
+                .expect("function_call content")
+                .contains("[REDACTED:SECRET_TOKEN]")
+        );
+        assert_eq!(steps[2]["actions"][0]["canonical"], "shell_command");
+
+        assert_eq!(steps[3]["role"], "tool");
+        assert_eq!(steps[3]["content"], "Reachable at [REDACTED:IP_ADDRESS]");
+
+        assert_eq!(steps[4]["role"], "user");
+        assert_eq!(steps[4]["content"], "Call [REDACTED:PHONE]");
     }
 }

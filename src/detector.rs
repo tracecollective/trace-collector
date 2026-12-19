@@ -544,39 +544,72 @@ pub fn apply_spans(text: &str, spans: &[Span]) -> String {
     out
 }
 
+/// Standard cache subpaths checked under `$XDG_CACHE_HOME` and `$HOME/.cache`.
+const CACHE_MODEL_SUBPATHS: &[&str] = &[
+    "trace-collective/egemma-pii-secrets",
+    "trace-collector/egemma/eg2cpu-model",
+];
+
+fn has_model_weights(dir: &Path) -> bool {
+    dir.join("model.safetensors").is_file() && dir.join("head.safetensors").is_file()
+}
+
+fn resolve_model_dir_with_bases(
+    explicit: Option<&Path>,
+    env_dirs: &[PathBuf],
+    cache_bases: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    for dir in env_dirs {
+        if !dir.as_os_str().is_empty() {
+            return Some(dir.clone());
+        }
+    }
+    for base in cache_bases {
+        for rel in CACHE_MODEL_SUBPATHS {
+            let candidate = base.join(rel);
+            if has_model_weights(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 /// Resolve the default `egemma-pii-secrets` model directory.
 ///
 /// Lookup order:
 /// 1. Explicit `--model-dir` flag
 /// 2. `TRACE_COLLECTOR_MODEL_DIR` or `TC_MODEL_DIR` environment variable
-/// 3. `$XDG_CACHE_HOME/trace-collective/egemma-pii-secrets` or `$HOME/.cache/trace-collective/egemma-pii-secrets`
+/// 3. `$XDG_CACHE_HOME` then `$HOME/.cache` for:
+///    - `trace-collective/egemma-pii-secrets`
+///    - `trace-collector/egemma/eg2cpu-model`
+///
+///    Valid directory symlinks inside the cache are followed.
 #[must_use]
 pub fn resolve_model_dir(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = explicit {
-        return Some(p.to_path_buf());
-    }
+    let mut env_dirs = Vec::new();
     for var in ["TRACE_COLLECTOR_MODEL_DIR", "TC_MODEL_DIR"] {
         if let Ok(env_dir) = std::env::var(var)
             && !env_dir.trim().is_empty()
         {
-            return Some(PathBuf::from(env_dir));
+            env_dirs.push(PathBuf::from(env_dir));
         }
     }
+    let mut cache_bases = Vec::new();
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
         && !xdg.trim().is_empty()
     {
-        let cache = PathBuf::from(xdg).join("trace-collective/egemma-pii-secrets");
-        if cache.join("model.safetensors").is_file() && cache.join("head.safetensors").is_file() {
-            return Some(cache);
-        }
+        cache_bases.push(PathBuf::from(xdg));
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let cache = PathBuf::from(home).join(".cache/trace-collective/egemma-pii-secrets");
-        if cache.join("model.safetensors").is_file() && cache.join("head.safetensors").is_file() {
-            return Some(cache);
-        }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        cache_bases.push(PathBuf::from(home).join(".cache"));
     }
-    None
+    resolve_model_dir_with_bases(explicit, &env_dirs, &cache_bases)
 }
 
 #[cfg(test)]
@@ -608,5 +641,43 @@ mod tests {
         assert_eq!(merged[0].end, 15);
         assert_eq!(merged[0].label, SpanLabel::SecretToken);
         assert!(merged[0].locked);
+    }
+
+    #[test]
+    fn model_auto_discovery_finds_standard_and_eg2cpu_cache_subpaths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_root = dir.path().join("cache");
+        let alt_model = cache_root.join("trace-collector/egemma/eg2cpu-model");
+        std::fs::create_dir_all(&alt_model).expect("mkdir");
+        std::fs::write(alt_model.join("model.safetensors"), b"stub").expect("write model");
+        std::fs::write(alt_model.join("head.safetensors"), b"stub").expect("write head");
+
+        let found = resolve_model_dir_with_bases(None, &[], std::slice::from_ref(&cache_root));
+        assert_eq!(found.as_deref(), Some(alt_model.as_path()));
+
+        // Primary subpath takes precedence when both exist.
+        let primary = cache_root.join("trace-collective/egemma-pii-secrets");
+        std::fs::create_dir_all(&primary).expect("mkdir primary");
+        std::fs::write(primary.join("model.safetensors"), b"stub").expect("write model");
+        std::fs::write(primary.join("head.safetensors"), b"stub").expect("write head");
+
+        let found_primary = resolve_model_dir_with_bases(None, &[], &[cache_root]);
+        assert_eq!(found_primary.as_deref(), Some(primary.as_path()));
+    }
+
+    #[test]
+    fn all_span_label_placeholders_use_consistent_upper_snake_format() {
+        for label in EGEMMA_LABELS {
+            let expected = format!("[REDACTED:{}]", label.as_code());
+            assert_eq!(label.placeholder(), expected);
+            assert!(
+                label
+                    .as_code()
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b == b'_'),
+                "non-canonical label code: {}",
+                label.as_code()
+            );
+        }
     }
 }

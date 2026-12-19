@@ -460,6 +460,11 @@ pub fn apply_veto(spans: Vec<Span>, text: &str) -> Vec<Span> {
             if r.veto_uuid.is_match(trimmed) || r.veto_bare_hex_digest.is_match(trimmed) {
                 return false;
             }
+            if s.label == SpanLabel::Person
+                && is_obvious_code_identifier(trimmed, text, s.start, s.end)
+            {
+                return false;
+            }
             if s.label.is_secret() {
                 let len = (s.end - s.start).max(1);
                 let covered: usize = vr
@@ -473,6 +478,215 @@ pub fn apply_veto(spans: Vec<Span>, text: &str) -> Vec<Span> {
             true
         })
         .collect()
+}
+
+/// Conservative veto for obvious programming/CLI code identifiers falsely tagged
+/// as `PERSON` by neural NER on coding traces.
+///
+/// Never vetoes spans inside home-directory paths (`/home/<user>`, `/Users/<user>`,
+/// `C:\Users\<user>`) or SSH/email login contexts (`<user>@...`), nor multi-word
+/// human names.
+fn is_obvious_code_identifier(trimmed: &str, text: &str, start: usize, end: usize) -> bool {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+
+    // Protect home-directory and SSH/email username contexts.
+    let before = &text[..start];
+    if before.ends_with("/home/")
+        || before.ends_with("/Users/")
+        || before.ends_with("\\Users\\")
+        || before.ends_with("Users\\")
+        || next_char(text, end) == Some('@')
+    {
+        return false;
+    }
+
+    // 1. CLI flags: --allow-root, -v, --no-egemma
+    if trimmed.starts_with('-')
+        && trimmed.len() >= 2
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return true;
+    }
+
+    // 2. Namespace / path / operator syntax or source/config file extensions
+    if trimmed.contains("::")
+        || trimmed.contains("->")
+        || trimmed.contains("=>")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return true;
+    }
+    if let Some((stem, ext)) = trimmed.rsplit_once('.')
+        && !stem.is_empty()
+        && matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "rs" | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "py"
+                | "go"
+                | "md"
+                | "json"
+                | "jsonl"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "sh"
+                | "db"
+                | "sql"
+                | "lock"
+                | "css"
+                | "html"
+                | "txt"
+                | "log"
+                | "xml"
+                | "csv"
+        )
+    {
+        return true;
+    }
+
+    // 3. snake_case / SCREAMING_SNAKE_CASE identifiers
+    if trimmed.contains('_') && trimmed.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return true;
+    }
+
+    // 4. lowerCamelCase identifiers (starts lowercase ASCII, has internal uppercase ASCII)
+    if trimmed.as_bytes()[0].is_ascii_lowercase() && trimmed.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return true;
+    }
+
+    // 5. All-lowercase kebab-case crate/package/CLI identifiers (e.g. trace-collector, serde-json)
+    if trimmed.contains('-')
+        && !trimmed.starts_with('-')
+        && !trimmed.ends_with('-')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && trimmed.bytes().any(|b| b.is_ascii_lowercase())
+    {
+        return true;
+    }
+
+    // 6. Single alphanumeric code token containing digits (e.g. eg2cpu, sha256, utf8, int8, m001)
+    if trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+        && trimmed.bytes().any(|b| b.is_ascii_alphabetic())
+        && trimmed.bytes().any(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+
+    // 7. Multi-hump PascalCase type/struct names (3+ humps like RecordHeldInput, or 2+ humps
+    //    ending with a common programming-type suffix like AllowRoots/BufReader/SpanLabel).
+    if trimmed.as_bytes()[0].is_ascii_uppercase()
+        && trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        let bytes = trimmed.as_bytes();
+        let mut humps = 1usize;
+        for w in bytes.windows(2) {
+            if w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase() {
+                humps += 1;
+            }
+        }
+        if humps >= 3 {
+            return true;
+        }
+        if humps >= 2 {
+            const TYPE_SUFFIXES: &[&str] = &[
+                "Error",
+                "Config",
+                "Options",
+                "Result",
+                "State",
+                "Context",
+                "Builder",
+                "Handler",
+                "Detector",
+                "Reader",
+                "Writer",
+                "Parser",
+                "Client",
+                "Server",
+                "Status",
+                "Report",
+                "Record",
+                "Input",
+                "Output",
+                "Policy",
+                "Mode",
+                "Kind",
+                "Type",
+                "Path",
+                "Dir",
+                "File",
+                "Buf",
+                "Map",
+                "Vec",
+                "Set",
+                "List",
+                "Table",
+                "Meta",
+                "Data",
+                "Rule",
+                "Rules",
+                "Span",
+                "Label",
+                "Token",
+                "Node",
+                "Item",
+                "Entry",
+                "Event",
+                "Trace",
+                "Session",
+                "Workspace",
+                "Harness",
+                "Envelope",
+                "Manifest",
+                "Archive",
+                "Transport",
+                "Target",
+                "Request",
+                "Response",
+                "Action",
+                "Step",
+                "Field",
+                "Filter",
+                "Summary",
+                "Batch",
+                "Model",
+                "Cache",
+                "Guard",
+                "Stream",
+                "Format",
+                "Schema",
+                "Version",
+                "Args",
+                "Cmd",
+                "Cli",
+                "Tui",
+                "Api",
+                "Db",
+                "Uri",
+                "Url",
+                "Json",
+                "Jsonl",
+                "Atif",
+                "Roots",
+            ];
+            if TYPE_SUFFIXES.iter().any(|suf| trimmed.ends_with(suf)) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -536,5 +750,48 @@ mod tests {
             from_b64_secret: false,
         }];
         assert_eq!(apply_veto(locked_span, plain_b64).len(), 1);
+    }
+
+    #[test]
+    fn person_code_identifier_veto_drops_code_tokens_and_preserves_names_and_usernames() {
+        let code_cases = [
+            "trace_collector",
+            "allowRoots",
+            "RecordHeldInput",
+            "BufReader",
+            "--allow-root",
+            "serde-json",
+            "eg2cpu",
+            "std::path::PathBuf",
+            "redactor.rs",
+        ];
+        for tok in code_cases {
+            let text = format!("Inspect {tok} next");
+            let start = "Inspect ".len();
+            let end = start + tok.len();
+            let kept = apply_veto(vec![Span::pii(start, end, SpanLabel::Person)], &text);
+            assert!(
+                kept.is_empty(),
+                "expected code identifier `{tok}` to be vetoed from PERSON, got {kept:?}"
+            );
+        }
+
+        // Real human names and home/login usernames MUST survive veto.
+        let keep_cases = [
+            ("Contact Alice Smith today", "Alice Smith"),
+            ("Reviewed by McDonald yesterday", "McDonald"),
+            ("Path /home/alice_1/work", "alice_1"),
+            ("SSH dev_user@prod-box", "dev_user"),
+        ];
+        for (text, target) in keep_cases {
+            let start = text.find(target).expect("substring");
+            let end = start + target.len();
+            let kept = apply_veto(vec![Span::pii(start, end, SpanLabel::Person)], text);
+            assert_eq!(
+                kept.len(),
+                1,
+                "expected real name/username `{target}` in `{text}` to survive PERSON veto"
+            );
+        }
     }
 }

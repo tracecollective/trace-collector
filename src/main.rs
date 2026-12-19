@@ -176,6 +176,11 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                                 hold_reasons: vec!["ignored_file_reference_omitted".to_owned()],
                                 hold_origin: HoldOrigin::Review,
                                 project: project_root,
+                                artifact_bytes: Some(&prepared_jsonl),
+                                report_bytes: Some(&report_bytes),
+                                event_count: redacted.records.len(),
+                                omission_counts: res.omissions.clone(),
+                                finding_counts: BTreeMap::new(),
                             })?;
                         } else {
                             ws.record_prepared(RecordPreparedInput {
@@ -204,6 +209,11 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                             hold_reasons: vec![format!("{code}: {message}")],
                             hold_origin: origin,
                             project: project_root,
+                            artifact_bytes: None,
+                            report_bytes: None,
+                            event_count: redacted.records.len(),
+                            omission_counts: redacted.omissions.clone(),
+                            finding_counts: BTreeMap::new(),
                         });
                     }
                     Err(_) => {}

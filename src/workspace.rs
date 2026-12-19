@@ -141,6 +141,11 @@ pub struct RecordHeldInput<'a> {
     pub hold_reasons: Vec<String>,
     pub hold_origin: HoldOrigin,
     pub project: Option<&'a Path>,
+    pub artifact_bytes: Option<&'a [u8]>,
+    pub report_bytes: Option<&'a [u8]>,
+    pub event_count: usize,
+    pub omission_counts: BTreeMap<String, usize>,
+    pub finding_counts: BTreeMap<String, usize>,
 }
 
 /// Request to dismiss a non-mandatory review warning.
@@ -540,17 +545,62 @@ impl Workspace {
         Ok(record)
     }
 
-    /// Record a held session and remove any stale staged prepared artifacts for it.
+    /// Record a held session while preserving its prepared metadata, omission
+    /// counts, and hold reasons.
+    ///
+    /// For [`HoldOrigin::MandatoryGitleaks`], any staged prepared artifacts are
+    /// removed so failed secret-scan output is never staged. For non-Gitleaks
+    /// review holds (e.g. `ignored_file_reference_omitted`), staged redacted
+    /// artifacts are preserved locally for review inspection.
     ///
     /// # Errors
     /// Returns [`CollectorError`] on invalid session ID or I/O error.
     pub fn record_held(&self, input: RecordHeldInput<'_>) -> Result<SessionRecord, CollectorError> {
         let sid = sanitize_session_id(input.session_id)?;
         let mut state = self.ensure_initialized(input.project)?;
-        self.remove_staged_artifacts(&sid);
+        if state.project.is_none()
+            && let Some(proj) = input.project
+        {
+            state.project = Some(
+                fs::canonicalize(proj)
+                    .unwrap_or_else(|_| proj.to_path_buf())
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
 
         let (source_sha, mtime_ns, size) =
             source_fingerprint(input.source_path).unwrap_or_else(|_| (String::new(), 0, 0));
+
+        let gitleaks_held = input.hold_origin == HoldOrigin::MandatoryGitleaks;
+        let (prepared_path, report_path, artifact_sha256, prepared_bytes) = if gitleaks_held {
+            self.remove_staged_artifacts(&sid);
+            (
+                None,
+                None,
+                input.artifact_bytes.map(sha256_hex),
+                input.artifact_bytes.map_or(0, |b| b.len() as u64),
+            )
+        } else if let Some(artifact_bytes) = input.artifact_bytes {
+            let prepared_rel = format!("prepared/{sid}.prepared.jsonl");
+            private_write(&self.root.join(&prepared_rel), artifact_bytes)?;
+            let report_rel = if let Some(report_bytes) = input.report_bytes {
+                let rel = format!("prepared/{sid}.prepared.report.json");
+                private_write(&self.root.join(&rel), report_bytes)?;
+                Some(rel)
+            } else {
+                None
+            };
+            (
+                Some(prepared_rel),
+                report_rel,
+                Some(sha256_hex(artifact_bytes)),
+                artifact_bytes.len() as u64,
+            )
+        } else {
+            self.remove_staged_artifacts(&sid);
+            (None, None, None, 0)
+        };
 
         let record = SessionRecord {
             session_id: sid.clone(),
@@ -563,15 +613,15 @@ impl Workspace {
             source_mtime_ns: mtime_ns,
             source_size: size,
             status: SessionStatus::Held,
-            prepared_path: None,
-            report_path: None,
-            artifact_sha256: None,
-            prepared_bytes: 0,
-            event_count: 0,
+            prepared_path,
+            report_path,
+            artifact_sha256,
+            prepared_bytes,
+            event_count: input.event_count,
             hold_reasons: input.hold_reasons,
-            gitleaks_held: input.hold_origin == HoldOrigin::MandatoryGitleaks,
-            omission_counts: BTreeMap::new(),
-            finding_counts: BTreeMap::new(),
+            gitleaks_held,
+            omission_counts: input.omission_counts,
+            finding_counts: input.finding_counts,
             reject_reason: None,
             reviewed: false,
             dismissed_findings: Vec::new(),

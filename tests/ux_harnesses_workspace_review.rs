@@ -401,6 +401,11 @@ fn workspace_auto_gitignore_guards_and_incremental_loop() {
         hold_reasons: vec!["gitleaks_findings_present".to_owned()],
         hold_origin: HoldOrigin::MandatoryGitleaks,
         project: None,
+        artifact_bytes: None,
+        report_bytes: None,
+        event_count: 1,
+        omission_counts: BTreeMap::new(),
+        finding_counts: BTreeMap::new(),
     })
     .expect("record held");
 
@@ -541,6 +546,11 @@ fn review_tui_is_masked_by_default_enforces_amber_warnings_and_refuses_gitleaks_
         hold_reasons: vec!["gitleaks_findings_present".to_owned()],
         hold_origin: HoldOrigin::MandatoryGitleaks,
         project: None,
+        artifact_bytes: None,
+        report_bytes: None,
+        event_count: 1,
+        omission_counts: BTreeMap::new(),
+        finding_counts: BTreeMap::new(),
     })
     .expect("record gitleaks hold");
 
@@ -598,6 +608,11 @@ fn cli_workspace_and_review_subcommands_end_to_end() {
         hold_reasons: vec!["gitleaks_findings_present".to_owned()],
         hold_origin: HoldOrigin::MandatoryGitleaks,
         project: None,
+        artifact_bytes: None,
+        report_bytes: None,
+        event_count: 1,
+        omission_counts: BTreeMap::new(),
+        finding_counts: BTreeMap::new(),
     })
     .expect("record held");
 
@@ -699,4 +714,70 @@ fn cli_workspace_and_review_subcommands_end_to_end() {
         .as_array()
         .expect("harnesses array");
     assert_eq!(harnesses.len(), 5);
+}
+
+#[test]
+fn held_session_preserves_full_metadata_and_review_artifact() {
+    let dir = tempdir().expect("tempdir");
+    let ws_root = dir.path().join("ws");
+    let ws = Workspace::new(&ws_root);
+    let source = dir.path().join("ignored.jsonl");
+    fs::write(
+        &source,
+        "{\"role\":\"user\",\"content\":\"raw\"}\n{\"role\":\"assistant\",\"content\":\"done\"}\n",
+    )
+    .expect("write source");
+
+    let prepared_bytes = b"{\"role\":\"user\",\"content\":\"[OMITTED:ignored_file]\"}\n{\"role\":\"assistant\",\"content\":\"done [REDACTED:EMAIL]\"}\n";
+    let report_bytes = b"{\"held_for_review\":true}\n";
+    let mut omissions = BTreeMap::new();
+    omissions.insert("ignored_file".to_owned(), 1);
+    omissions.insert("pii_redacted".to_owned(), 1);
+
+    let rec = ws
+        .record_held(RecordHeldInput {
+            session_id: "sess-review-held",
+            agent: "codex",
+            source_path: &source,
+            hold_reasons: vec!["ignored_file_reference_omitted".to_owned()],
+            hold_origin: HoldOrigin::Review,
+            project: None,
+            artifact_bytes: Some(prepared_bytes),
+            report_bytes: Some(report_bytes),
+            event_count: 2,
+            omission_counts: omissions.clone(),
+            finding_counts: BTreeMap::new(),
+        })
+        .expect("record held review session");
+
+    assert_eq!(rec.status, SessionStatus::Held);
+    assert!(!rec.gitleaks_held);
+    assert_eq!(rec.event_count, 2);
+    assert_eq!(rec.prepared_bytes, prepared_bytes.len() as u64);
+    assert!(rec.artifact_sha256.is_some());
+    assert!(rec.prepared_path.is_some());
+    assert_eq!(rec.omission_counts, omissions);
+    assert_eq!(
+        rec.hold_reasons,
+        vec!["ignored_file_reference_omitted".to_owned()]
+    );
+
+    // Reload via workspace list and review loader to verify full persistence.
+    let listed = ws
+        .list_sessions(Some(&[SessionStatus::Held]))
+        .expect("list held");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].event_count, 2);
+    assert_eq!(listed[0].prepared_bytes, prepared_bytes.len() as u64);
+    assert_eq!(listed[0].artifact_sha256, rec.artifact_sha256);
+    assert_eq!(listed[0].omission_counts, omissions);
+
+    let review = load_review_target("sess-review-held", &ws_root).expect("load held review");
+    assert_eq!(review.events.len(), 2);
+    assert_eq!(review.artifact_sha256, rec.artifact_sha256);
+    assert_eq!(review.omission_counts, omissions);
+    assert_eq!(
+        review.hold_reasons,
+        vec!["ignored_file_reference_omitted".to_owned()]
+    );
 }

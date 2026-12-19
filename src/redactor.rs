@@ -13,10 +13,12 @@ use crate::error::CollectorError;
 use crate::provenance::AllowRoots;
 use crate::trace_rules;
 use clap::ValueEnum;
+use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Maximum recursion depth for decoding nested JSON-in-string fields.
 const MAX_NESTED_JSON_DEPTH: usize = 4;
@@ -113,6 +115,7 @@ pub fn redact_jsonl(
     let mut records: Vec<Value> = Vec::new();
     let mut harness = Harness::Unknown;
     let mut session_cwd: Option<PathBuf> = None;
+    let mut antigravity_session_id: Option<String> = None;
 
     for (idx, line) in raw_jsonl.lines().enumerate() {
         let trimmed = line.trim();
@@ -130,6 +133,11 @@ pub fn redact_jsonl(
             })?;
         if harness == Harness::Unknown {
             harness = detect_harness_from_value(&val);
+        }
+        if antigravity_session_id.is_none()
+            && let Some(id) = crate::harnesses::antigravity::extract_antigravity_session_id(&val)
+        {
+            antigravity_session_id = Some(id.to_owned());
         }
         if let Some(cwd) =
             crate::harnesses::antigravity::extract_antigravity_cwd(&val, Some(allow_roots))
@@ -161,6 +169,21 @@ pub fn redact_jsonl(
         && crate::harnesses::antigravity::is_antigravity_filename(source_path)
     {
         harness = Harness::Antigravity;
+    }
+
+    if session_cwd.is_none()
+        && (harness == Harness::Antigravity
+            || crate::harnesses::antigravity::is_antigravity_filename(source_path))
+    {
+        let candidates = crate::harnesses::antigravity::resolve_antigravity_cwds_for_path(
+            source_path,
+            antigravity_session_id.as_deref(),
+        );
+        if let Some(matched) = candidates.iter().find(|p| allow_roots.contains(p)) {
+            session_cwd = Some(matched.clone());
+        } else if let Some(first) = candidates.into_iter().next() {
+            session_cwd = Some(first);
+        }
     }
 
     if records.is_empty() {
@@ -431,6 +454,29 @@ fn walk_collect(
                 return false;
             }
 
+            // Omit base64-encoded binary/media data URIs (e.g. screenshots in `image_url`)
+            // BEFORE nested JSON parsing or NER/trace_rules scanning so multi-megabyte media
+            // payloads never stall neural inference.
+            if let Some(omitted_count) = omit_media_data_uris(s) {
+                mutated = true;
+                *ctx.omissions
+                    .entry("media_data_uri".to_owned())
+                    .or_insert(0) += omitted_count;
+                let entry = ctx
+                    .modifications
+                    .entry(atif_pointer.to_owned())
+                    .or_insert_with(|| FieldModification {
+                        strategy: "omitted",
+                        reason: "policy",
+                        code: "MEDIA_DATA_URI".to_owned(),
+                        count: 0,
+                    });
+                entry.count += omitted_count;
+                if is_exact_canonical_marker(s) {
+                    return true;
+                }
+            }
+
             // Gate 1: Decode nested JSON-in-string (e.g. tool arguments containing `\u0041`,
             // escaped quotes, or numeric phone fields like `"phone": 15551234567`).
             let trimmed = s.trim();
@@ -595,6 +641,45 @@ fn is_exact_canonical_marker(s: &str) -> bool {
         && inner
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn media_data_uri_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)data:(?:image|audio|video|application/octet-stream|application/pdf|font)/[^;\s"',}\]]+;base64,[A-Za-z0-9+/=]{64,}(?:[\r\n]+[A-Za-z0-9+/=]+)*"#,
+        )
+        .expect("static media data URI regex is valid")
+    })
+}
+
+/// Replace base64-encoded binary/media data URIs with `[OMITTED:media_data_uri]`
+/// in place, returning the number of omitted URIs if any were replaced.
+fn omit_media_data_uris(s: &mut String) -> Option<usize> {
+    if s.len() < 80
+        || !s
+            .as_bytes()
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b";base64,"))
+    {
+        return None;
+    }
+    let rx = media_data_uri_regex();
+    let mut count = 0usize;
+    let mut out = String::with_capacity(s.len().min(4096));
+    let mut last = 0usize;
+    for m in rx.find_iter(s) {
+        out.push_str(&s[last..m.start()]);
+        out.push_str("[OMITTED:media_data_uri]");
+        last = m.end();
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    out.push_str(&s[last..]);
+    *s = out;
+    Some(count)
 }
 
 fn is_opaque_ciphertext_field(key_name: Option<&str>, pointer: &str) -> bool {
@@ -839,5 +924,64 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn base64_media_data_uris_are_omitted_before_ner_scanning() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).expect("mkdir");
+        let trace_path = root.join("codex.jsonl");
+
+        let big_png_b64 = "A".repeat(4096);
+        let standalone_uri = format!("data:image/png;base64,{big_png_b64}");
+        let embedded = format!(
+            "Screenshot: data:image/jpeg;base64,{} — contact alice@example.org",
+            "B".repeat(256)
+        );
+        let line1 = serde_json::json!({
+            "type": "session_meta",
+            "payload": { "cwd": root.display().to_string() }
+        })
+        .to_string();
+        let line2 = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_image", "image_url": standalone_uri },
+                    { "type": "input_text", "text": embedded }
+                ]
+            }
+        })
+        .to_string();
+        let raw = format!("{line1}\n{line2}\n");
+
+        let allow = AllowRoots::try_new(&[root]).expect("allow");
+        let res = redact_jsonl(
+            &raw,
+            &trace_path,
+            &allow,
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("redact media data uri");
+
+        assert_eq!(res.omissions.get("media_data_uri"), Some(&2));
+        assert_eq!(
+            res.records[1].pointer("/payload/content/0/image_url"),
+            Some(&Value::String("[OMITTED:media_data_uri]".to_owned()))
+        );
+        let text_out = res.records[1]
+            .pointer("/payload/content/1/text")
+            .and_then(Value::as_str)
+            .expect("embedded text");
+        assert!(text_out.contains("[OMITTED:media_data_uri]"));
+        assert!(text_out.contains("[REDACTED:EMAIL]"));
+        assert!(!text_out.contains("alice@example.org"));
+        assert!(!text_out.contains("BBBBBBBB"));
     }
 }
