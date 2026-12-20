@@ -300,6 +300,31 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                 SubmitMode::Live
             };
 
+            // Pre-parse and validate HF target BEFORE reading ANY credentials (including
+            // `--tc-token-file` on `--target both`!) so unsupported live HF Buckets fail
+            // closed with zero credential reads and zero HTTP calls.
+            let parsed_hf_target = if run_hf {
+                let raw_target = hf_target.ok_or_else(|| CollectorError::InvalidInput {
+                    message: "`--hf-target` is required when targeting Hugging Face".to_owned(),
+                    hint: "pass `--hf-target hf://datasets/<owner>/<repo>` (or `hf://buckets/<owner>/<bucket>` with `--dry-run`)".to_owned(),
+                })?;
+                let parsed: HfTarget = raw_target.parse()?;
+                if mode == SubmitMode::Live
+                    && parsed.surface == trace_collector::upload_hf::HfSurface::Bucket
+                {
+                    return Err(CollectorError::InvalidInput {
+                        message: format!(
+                            "live Hugging Face Storage Bucket upload (`hf://buckets/{}/{}`) is not yet supported (official HF Buckets require Xet `/batch` upload)",
+                            parsed.owner, parsed.name
+                        ),
+                        hint: "use `hf://datasets/<owner>/<repo>` for non-LFS trace uploads, `--dry-run` for offline planning, or `prepare --atif` for local export".to_owned(),
+                    });
+                }
+                Some(parsed)
+            } else {
+                None
+            };
+
             let tc_target = if run_tc {
                 let bearer_token = if mode == SubmitMode::Live {
                     match &tc_token_file {
@@ -329,24 +354,7 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                 None
             };
 
-            let hf_submit = if run_hf {
-                let raw_target = hf_target.ok_or_else(|| CollectorError::InvalidInput {
-                    message: "`--hf-target` is required when targeting Hugging Face".to_owned(),
-                    hint: "pass `--hf-target hf://buckets/<owner>/<bucket>` or `--hf-target hf://datasets/<owner>/<repo>`".to_owned(),
-                })?;
-                let parsed_target: HfTarget = raw_target.parse()?;
-                // Reject unsupported live HF Bucket uploads BEFORE reading any credential file or env var!
-                if mode == SubmitMode::Live
-                    && parsed_target.surface == trace_collector::upload_hf::HfSurface::Bucket
-                {
-                    return Err(CollectorError::InvalidInput {
-                        message: format!(
-                            "live Hugging Face Storage Bucket upload (`hf://buckets/{}/{}`) is not yet supported (official HF Buckets require Xet `/batch` upload)",
-                            parsed_target.owner, parsed_target.name
-                        ),
-                        hint: "use `hf://datasets/<owner>/<repo>` for non-LFS trace uploads, `--dry-run` for offline planning, or `prepare --atif` for local export".to_owned(),
-                    });
-                }
+            let hf_submit = if let Some(parsed_target) = parsed_hf_target {
                 let mut hf_cfg = HfUploadConfig::new(parsed_target);
                 hf_cfg.hub_origin = hf_hub_origin;
                 hf_cfg.visibility = hf_visibility;

@@ -113,13 +113,17 @@ pub struct TcCapabilitiesLimits {
     pub multipart_part_size: Option<u64>,
 }
 
-/// Parse advertised size limits from a `/v1/capabilities` JSON response body
-/// (supporting either nested `limits` / `upload_limits` objects or top-level keys).
+/// Parse advertised `envelope-v1` size limits from a `/v1/capabilities` JSON response body.
+///
+/// Prioritizes the `envelope_v1` object (falling back to `limits` / `upload_limits`),
+/// and NEVER treats legacy top-level `max_upload_bytes` (legacy JSON intake cap) as an
+/// `envelope-v1` compressed archive cap.
 #[must_use]
 pub fn parse_tc_capabilities(body: &[u8]) -> Option<TcCapabilitiesLimits> {
     let val: serde_json::Value = serde_json::from_slice(body).ok()?;
     let scope = val
-        .get("limits")
+        .get("envelope_v1")
+        .or_else(|| val.get("limits"))
         .or_else(|| val.get("upload_limits"))
         .unwrap_or(&val);
     let pick_u64 = |keys: &[&str]| -> Option<u64> {
@@ -128,15 +132,11 @@ pub fn parse_tc_capabilities(body: &[u8]) -> Option<TcCapabilitiesLimits> {
             .filter(|&v| v > 0)
     };
     let limits = TcCapabilitiesLimits {
-        max_compressed_bytes: pick_u64(&[
-            "max_compressed_bytes",
-            "max_archive_bytes",
-            "max_upload_bytes",
-        ]),
+        max_compressed_bytes: pick_u64(&["max_compressed_bytes", "max_archive_bytes"]),
         max_uncompressed_bytes: pick_u64(&["max_uncompressed_bytes", "max_expanded_bytes"]),
         tier1_max_bytes: pick_u64(&["tier1_max_bytes", "direct_upload_max_bytes"]),
         tier2a_max_bytes: pick_u64(&["tier2a_max_bytes", "single_part_max_bytes"]),
-        multipart_part_size: pick_u64(&["multipart_part_size", "part_size_bytes"]),
+        multipart_part_size: pick_u64(&["part_size_bytes", "multipart_part_size"]),
     };
     if limits == TcCapabilitiesLimits::default() {
         None
@@ -1313,7 +1313,39 @@ mod tests {
             ExitCode::InvalidInput
         );
 
-        // 2. Server advertising higher caps dynamically enables Tier 2b multipart above tier2a_max_bytes.
+        // 2. Server advertising BOTH legacy top-level `max_upload_bytes` (32 MiB) AND
+        //    `envelope_v1` (64 MiB compressed / 256 MiB uncompressed): must read `envelope_v1`,
+        //    NEVER legacy `max_upload_bytes`!
+        let dual_caps = parse_tc_capabilities(
+            br#"{
+                "max_upload_bytes": 33554432,
+                "envelope_v1": {
+                    "max_compressed_bytes": 67108864,
+                    "max_uncompressed_bytes": 268435456,
+                    "tier1_max_bytes": 8388608,
+                    "tier2a_max_bytes": 67108864,
+                    "part_size_bytes": 16777216
+                }
+            }"#,
+        )
+        .expect("parse dual capabilities");
+        assert_eq!(dual_caps.max_compressed_bytes, Some(67_108_864));
+        assert_eq!(dual_caps.max_uncompressed_bytes, Some(268_435_456));
+        assert_eq!(dual_caps.tier1_max_bytes, Some(8_388_608));
+        assert_eq!(dual_caps.tier2a_max_bytes, Some(67_108_864));
+        assert_eq!(dual_caps.multipart_part_size, Some(16_777_216));
+        let mut dual_cfg = cfg.clone();
+        dual_cfg.apply_server_capabilities(&dual_caps);
+        // A 48 MiB envelope (between legacy 32 MiB and envelope_v1 64 MiB) MUST pass!
+        let mid_env = dummy_envelope(48 * 1024 * 1024, 128 * 1024 * 1024);
+        assert_eq!(
+            plan_tc_upload(&mid_env, &dual_cfg)
+                .expect("48 MiB passes under 64 MiB envelope_v1 cap")
+                .tier,
+            UploadTier::Tier2aSinglePart
+        );
+
+        // 3. Server advertising higher caps dynamically enables Tier 2b multipart above tier2a_max_bytes.
         let higher_caps = parse_tc_capabilities(
             br#"{"limits":{"max_compressed_bytes":209715200,"max_uncompressed_bytes":1073741824,"tier2a_max_bytes":104857600}}"#,
         )

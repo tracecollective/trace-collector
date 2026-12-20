@@ -48,12 +48,31 @@ jobs:
       - name: Run test suite
         run: cargo test --workspace
 
-      - name: Build release binary & run packaged-binary smoke gate
+      - name: Cache offline egemma-pii-secrets weights
+        id: model-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/trace-collective/egemma-pii-secrets
+          key: egemma-pii-model-rev-98eba7d5
+
+      - name: Provision offline egemma-pii-secrets weights & ATIF 2.0.0 SDK
+        run: |
+          python3 -m pip install --quiet 'atif[pydantic]==2.0.0' 'huggingface_hub>=0.25'
+          if [[ "${{ steps.model-cache.outputs.cache-hit }}" != "true" ]]; then
+            python3 - "${HOME}/.cache/trace-collective/egemma-pii-secrets" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+snapshot_download(
+    repo_id="nekomimi-llc/egemma-pii-secrets",
+    revision="98eba7d519b1e639d6fb4ebbe83355d6f01a6502",
+    local_dir=sys.argv[1],
+    allow_patterns=["head.safetensors", "encoder/config.json", "encoder/model.safetensors", "tokenizer/tokenizer.json"],
+)
+PY
+          fi
+
+      - name: Build release binary & run mandatory --strict packaged-binary smoke gate
         run: |
           cargo build --release --locked --bin trace-collector
-          python3 -m pip install --quiet 'atif[pydantic]==2.0.0'
-          if [[ -n "${TC_MODEL_DIR:-}" && ( -f "${TC_MODEL_DIR}/model.safetensors" || -f "${TC_MODEL_DIR}/encoder/model.safetensors" ) ]]; then
+          TC_MODEL_DIR="${HOME}/.cache/trace-collective/egemma-pii-secrets" \
             ./scripts/smoke-packaged-binary.sh --strict target/release/trace-collector
-          else
-            ./scripts/smoke-packaged-binary.sh target/release/trace-collector
-          fi

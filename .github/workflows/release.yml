@@ -71,22 +71,40 @@ jobs:
           tar -czf "dist/${ARCHIVE}" -C "${STAGE}" trace-collector LICENSE README.md
           ls -lh "dist/${ARCHIVE}"
 
-      - name: Run packaged-binary smoke gate on extracted tarball (Linux x86_64)
+      - name: Cache offline egemma-pii-secrets weights (Linux x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        id: model-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/trace-collective/egemma-pii-secrets
+          key: egemma-pii-model-rev-98eba7d5
+
+      - name: Run mandatory --strict packaged-binary smoke gate on extracted tarball (Linux x86_64)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
           curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
             | tar -xz -C /usr/local/bin gitleaks
-          python3 -m pip install --quiet 'atif[pydantic]==2.0.0'
+          python3 -m pip install --quiet 'atif[pydantic]==2.0.0' 'huggingface_hub>=0.25'
+          MODEL_CACHE_DIR="${HOME}/.cache/trace-collective/egemma-pii-secrets"
+          if [[ "${{ steps.model-cache.outputs.cache-hit }}" != "true" ]]; then
+            python3 - "${MODEL_CACHE_DIR}" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+snapshot_download(
+    repo_id="nekomimi-llc/egemma-pii-secrets",
+    revision="98eba7d519b1e639d6fb4ebbe83355d6f01a6502",
+    local_dir=sys.argv[1],
+    allow_patterns=["head.safetensors", "encoder/config.json", "encoder/model.safetensors", "tokenizer/tokenizer.json"],
+)
+PY
+          fi
           TAG="${{ steps.tag.outputs.tag }}"
           ARCHIVE="dist/trace-collector-${TAG}-${{ matrix.target }}.tar.gz"
           EXTRACT_DIR="$(mktemp -d)"
           tar -xzf "${ARCHIVE}" -C "${EXTRACT_DIR}"
-          if [[ -n "${TC_MODEL_DIR:-}" && ( -f "${TC_MODEL_DIR}/model.safetensors" || -f "${TC_MODEL_DIR}/encoder/model.safetensors" ) ]]; then
+          TC_MODEL_DIR="${MODEL_CACHE_DIR}" \
             ./scripts/smoke-packaged-binary.sh --strict "${EXTRACT_DIR}/trace-collector"
-          else
-            ./scripts/smoke-packaged-binary.sh "${EXTRACT_DIR}/trace-collector"
-          fi
           rm -rf "${EXTRACT_DIR}"
 
       - name: Upload release archive artifact

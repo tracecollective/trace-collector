@@ -197,9 +197,13 @@ pub fn render_atif_v2_jsonl(
         .iter()
         .zip(trace.per_record_modifications.iter())
     {
-        // Check if this record is a tool_result / function_call_output that links to a prior action.
+        // Attach any `tool_result` / `function_call_output` blocks to their matching prior action.
+        // For mixed records (e.g. Claude `user` message containing BOTH `tool_result` AND `text`),
+        // attach the `tool_result` outputs to their actions AND still emit a `user` step for the
+        // remaining non-tool_result user text!
         let tool_results = extract_tool_results(rec);
-        if !tool_results.is_empty() && is_pure_tool_result_record(rec) {
+        let pure_tool_result = !tool_results.is_empty() && is_pure_tool_result_record(rec);
+        if !tool_results.is_empty() {
             let mut all_linked = true;
             for tr in &tool_results {
                 if let Some(cid) = tr.source_call_id.as_deref()
@@ -220,18 +224,22 @@ pub fn render_atif_v2_jsonl(
                     all_linked = false;
                 }
             }
-            if all_linked {
+            if pure_tool_result && all_linked {
                 continue;
             }
         }
 
         let raw_role = infer_role(rec);
-        let source = if !tool_results.is_empty() && is_pure_tool_result_record(rec) {
+        let source = if pure_tool_result {
             "agent"
         } else {
             map_role_to_atif_source(&raw_role)
         };
-        let preview_text = extract_preview_text(rec);
+        let preview_text = if !tool_results.is_empty() && !pure_tool_result {
+            extract_non_tool_result_text(rec)
+        } else {
+            extract_preview_text(rec)
+        };
         let extracted_actions = extract_actions(rec);
 
         let mut content_parts: Vec<AtifContentPart> = Vec::new();
@@ -434,6 +442,24 @@ fn is_visible_content_pointer(ptr: &str) -> bool {
     ]
     .iter()
     .any(|prefix| ptr == *prefix || ptr.starts_with(&format!("{prefix}/")))
+}
+
+fn extract_non_tool_result_text(rec: &Value) -> Option<String> {
+    for ptr in ["/message/content", "/content"] {
+        if let Some(arr) = rec.pointer(ptr).and_then(Value::as_array) {
+            let mut parts = Vec::new();
+            for item in arr {
+                if item.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    continue;
+                }
+                extract_block_text(item, &mut parts);
+            }
+            if !parts.is_empty() {
+                return Some(parts.join("\n"));
+            }
+        }
+    }
+    None
 }
 
 fn is_pure_tool_result_record(rec: &Value) -> bool {
@@ -1274,6 +1300,57 @@ mod tests {
                 .as_array()
                 .expect("tool output redactions")
                 .is_empty()
+        );
+
+        // 4b. Claude Code mixed `tool_result` + user `text` in same record:
+        // attaches `tool_result` to prior action AND preserves user text in a `user` step!
+        let cc_mixed_raw = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "cc-2",
+                "cwd": root.display().to_string(),
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "tu_mix", "name": "Read", "input": {"file_path": "a.rs"}}
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "cc-2",
+                "cwd": root.display().to_string(),
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "tu_mix", "content": "file contents"},
+                        {"type": "text", "text": "Now refactor it please"}
+                    ]
+                }
+            })
+        );
+        let cc_mixed_redacted = redact_jsonl(
+            &cc_mixed_raw,
+            &cc_path,
+            &allow,
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("redact claude mixed");
+        let cc_mixed_atif = render_atif_v2_jsonl(&cc_mixed_redacted, "env-cc-mix").expect("atif");
+        let (_, _, cc_mixed_steps) = parse_atif_lines(&cc_mixed_atif);
+        assert_eq!(cc_mixed_steps.len(), 2);
+        assert_eq!(
+            cc_mixed_steps[0]["step"]["actions"][0]["output"][0]["text"],
+            "file contents"
+        );
+        assert_eq!(cc_mixed_steps[1]["step"]["source"], "user");
+        assert_eq!(
+            cc_mixed_steps[1]["step"]["content"][0]["text"],
+            "Now refactor it please"
         );
 
         // 5. OpenCode (v2 & v1)

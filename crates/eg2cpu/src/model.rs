@@ -239,10 +239,10 @@ impl Model {
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
-        let encoder_dir = if dir.join("model.safetensors").is_file() && dir.join("config.json").is_file() {
-            dir.to_path_buf()
-        } else if dir.join("encoder/model.safetensors").is_file() && dir.join("encoder/config.json").is_file() {
+        let encoder_dir = if dir.join("encoder/model.safetensors").is_file() && dir.join("encoder/config.json").is_file() {
             dir.join("encoder")
+        } else if dir.join("model.safetensors").is_file() && dir.join("config.json").is_file() {
+            dir.to_path_buf()
         } else {
             let from = if std::env::var_os("EG2_MODEL_DIR").is_some() { " (EG2_MODEL_DIR)" } else { "" };
             return Err(anyhow!(

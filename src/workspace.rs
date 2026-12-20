@@ -57,6 +57,96 @@ fn global_decisions_path() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".local/state/trace-collector/decisions.json"))
 }
 
+fn acquire_decisions_lock(
+    decisions_path: &Path,
+    exclusive: bool,
+) -> Result<fs::File, CollectorError> {
+    if let Some(parent) = decisions_path.parent() {
+        if let Ok(meta) = fs::symlink_metadata(parent)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CollectorError::SafetyBlock {
+                code: "symlink_refused",
+                message: format!("refusing symlinked state directory: {}", parent.display()),
+                hint: "use a regular local directory for trace-collector state".to_owned(),
+            });
+        }
+        create_private_dir(parent)?;
+    }
+
+    let lock_path = decisions_path.with_file_name(".decisions.lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CollectorError::SafetyBlock {
+            code: "symlink_refused",
+            message: format!(
+                "refusing symlinked decisions lock file: {}",
+                lock_path.display()
+            ),
+            hint: "remove the symlinked lock file before retrying".to_owned(),
+        });
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| CollectorError::io(&lock_path, e))?;
+
+    if exclusive {
+        file.lock().map_err(|e| CollectorError::io(&lock_path, e))?;
+    } else {
+        file.lock_shared()
+            .map_err(|e| CollectorError::io(&lock_path, e))?;
+    }
+    Ok(file)
+}
+
+fn load_global_decisions_unlocked(path: &Path) -> Result<GlobalDecisions, CollectorError> {
+    if !path.exists() {
+        return Ok(GlobalDecisions {
+            format: DECISIONS_FORMAT.to_owned(),
+            rejected_archives: BTreeMap::new(),
+            rejected_primary_digests: BTreeMap::new(),
+        });
+    }
+    let raw = read_regular_file(path)?;
+    if raw.iter().all(u8::is_ascii_whitespace) {
+        return Err(CollectorError::SafetyBlock {
+            code: "corrupt_decisions_ledger",
+            message: format!(
+                "global decisions ledger {} is empty/truncated; failing closed without overwriting",
+                path.display()
+            ),
+            hint: "inspect or restore decisions.json before retrying reject or submit".to_owned(),
+        });
+    }
+    let parsed: GlobalDecisions =
+        serde_json::from_slice(&raw).map_err(|e| CollectorError::SafetyBlock {
+            code: "corrupt_decisions_ledger",
+            message: format!(
+                "global decisions ledger {} is malformed JSON ({e}); failing closed without overwriting",
+                path.display()
+            ),
+            hint: "inspect or restore decisions.json before retrying reject or submit".to_owned(),
+        })?;
+    if parsed.format != DECISIONS_FORMAT {
+        return Err(CollectorError::SafetyBlock {
+            code: "unsupported_decisions_format",
+            message: format!(
+                "global decisions ledger {} has unsupported format `{}` (expected `{DECISIONS_FORMAT}`)",
+                path.display(),
+                parsed.format
+            ),
+            hint: "inspect or migrate decisions.json before retrying reject or submit".to_owned(),
+        });
+    }
+    Ok(parsed)
+}
+
 fn load_global_decisions() -> Result<GlobalDecisions, CollectorError> {
     let Some(path) = global_decisions_path() else {
         return Ok(GlobalDecisions {
@@ -72,20 +162,22 @@ fn load_global_decisions() -> Result<GlobalDecisions, CollectorError> {
             rejected_primary_digests: BTreeMap::new(),
         });
     }
-    let raw = read_regular_file(&path)?;
-    let parsed: GlobalDecisions = serde_json::from_slice(&raw)?;
-    Ok(parsed)
+    let _lock = acquire_decisions_lock(&path, false)?;
+    load_global_decisions_unlocked(&path)
 }
 
 fn persist_global_rejection(entry: &RejectedArchiveEntry) -> Result<(), CollectorError> {
     let Some(path) = global_decisions_path() else {
-        return Ok(());
+        return Err(CollectorError::Io {
+            path: PathBuf::from("decisions.json"),
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "cannot resolve HOME or XDG_STATE_HOME for durable global rejection ledger",
+            ),
+        });
     };
-    let mut decisions = load_global_decisions().unwrap_or_else(|_| GlobalDecisions {
-        format: DECISIONS_FORMAT.to_owned(),
-        rejected_archives: BTreeMap::new(),
-        rejected_primary_digests: BTreeMap::new(),
-    });
+    let _lock = acquire_decisions_lock(&path, true)?;
+    let mut decisions = load_global_decisions_unlocked(&path)?;
     decisions.format = DECISIONS_FORMAT.to_owned();
     if let Some(sha) = &entry.archive_sha256 {
         decisions
@@ -758,7 +850,6 @@ impl Workspace {
         record.prepared_bytes = 0;
         record.updated_at = now_iso8601_utc();
         let updated = record.clone();
-        self.save(&state)?;
         if updated.archive_sha256.is_some() || updated.artifact_sha256.is_some() {
             let entry = RejectedArchiveEntry {
                 archive_sha256: updated.archive_sha256.clone(),
@@ -769,6 +860,7 @@ impl Workspace {
             };
             persist_global_rejection(&entry)?;
         }
+        self.save(&state)?;
         Ok(updated)
     }
 

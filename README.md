@@ -61,7 +61,7 @@ trace-collector submit \
 ### Prerequisites (`gitleaks` & Offline PII Weights)
 
 - **Gitleaks (mandatory):** Installed automatically via Homebrew, or install via `brew install gitleaks` / [github.com/gitleaks/gitleaks](https://github.com/gitleaks/gitleaks). There is no `--skip-gitleaks` flag.
-- **Offline PII/secret weights (required for `prepare`):** Download `nekomimi-llc/egemma-pii-secrets` (`model.safetensors`, `head.safetensors`, `config.json`, and `tokenizer.eg2tok` or `tokenizer.json`) into `~/.cache/trace-collective/egemma-pii-secrets`, or pass `--model-dir <dir>` / set `TC_MODEL_DIR`:
+- **Offline PII/secret weights (required for `prepare`):** Download `nekomimi-llc/egemma-pii-secrets` (`head.safetensors`, `model.safetensors`, `config.json`, and `tokenizer.json` — flat or upstream `encoder/` + `tokenizer/` layout; `tokenizer.json` is required, with optional `tokenizer.eg2tok` cache) into `~/.cache/trace-collective/egemma-pii-secrets`, or pass `--model-dir <dir>` / set `TC_MODEL_DIR`:
 
 ```bash
 hf download nekomimi-llc/egemma-pii-secrets \

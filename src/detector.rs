@@ -272,11 +272,27 @@ pub fn resolve_model_files(dir: &Path) -> ResolvedModelFiles {
             .map(|rel| dir.join(rel))
             .find(|p| p.is_file())
     };
+    // Prefer `encoder/model.safetensors` & `encoder/config.json` when present (matching
+    // `eg2cpu::Model::load` on upstream `hf download` layouts that also contain a wrapper
+    // root `config.json`), falling back to flat root files.
+    let use_encoder_subdir = dir.join("encoder/model.safetensors").is_file()
+        && dir.join("encoder/config.json").is_file();
+    let (model_safetensors, config_json) = if use_encoder_subdir {
+        (
+            Some(dir.join("encoder/model.safetensors")),
+            Some(dir.join("encoder/config.json")),
+        )
+    } else {
+        (
+            pick(&["model.safetensors", "encoder/model.safetensors"]),
+            pick(&["config.json", "encoder/config.json"]),
+        )
+    };
     ResolvedModelFiles {
-        model_safetensors: pick(&["model.safetensors", "encoder/model.safetensors"]),
+        model_safetensors,
         head_safetensors: pick(&["head.safetensors"]),
-        config_json: pick(&["config.json", "encoder/config.json"]),
-        tokenizer_json: pick(&["tokenizer.json", "tokenizer/tokenizer.json"]),
+        config_json,
+        tokenizer_json: pick(&["tokenizer/tokenizer.json", "tokenizer.json"]),
         tokenizer_eg2tok: pick(&["tokenizer.eg2tok", "tokenizer/tokenizer.eg2tok"]),
     }
 }
@@ -946,6 +962,10 @@ mod tests {
             std::fs::write(flat.join(rel_flat), bytes).expect("write flat");
             std::fs::write(upstream.join(rel_up), bytes).expect("write upstream");
         }
+        // Upstream HF repo also has a root wrapper `config.json` that differs from `encoder/config.json`;
+        // `resolve_model_files` must pick `encoder/config.json` (matching `eg2cpu::Model::load`) so
+        // flat and upstream layouts produce the IDENTICAL public model_revision digest!
+        std::fs::write(upstream.join("config.json"), b"{\"wrapper\":true}").expect("write wrapper");
         // Adding a local-only tokenizer.eg2tok cache must NOT change the public upstream digest.
         std::fs::write(flat.join("tokenizer.eg2tok"), b"local-cache-only").expect("write eg2tok");
 

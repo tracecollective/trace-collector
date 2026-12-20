@@ -1360,3 +1360,192 @@ fn delivery_enforces_archive_bound_holds_rejections_and_review_quickstart() {
         .expect_err("mandatory gitleaks hold must NEVER be overridable");
     assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
 }
+
+#[test]
+fn global_decisions_lock_preserves_concurrent_rejects_and_fails_closed_on_corruption() {
+    if !probe_gitleaks().available {
+        return;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_trace-collector");
+    let dir = tempdir().expect("tempdir");
+    let state_home = dir.path().join("xdg_state");
+    let ws1_root = dir.path().join("ws1");
+    let ws2_root = dir.path().join("ws2");
+    let proj = dir.path().join("proj");
+    fs::create_dir_all(&proj).expect("mkdir proj");
+
+    let src1 = proj.join("s1.jsonl");
+    let src2 = proj.join("s2.jsonl");
+    fs::write(&src1, "{\"role\":\"user\",\"content\":\"one\"}\n").expect("write s1");
+    fs::write(&src2, "{\"role\":\"user\",\"content\":\"two\"}\n").expect("write s2");
+
+    let sha1 = "1".repeat(64);
+    let sha2 = "2".repeat(64);
+    Workspace::new(&ws1_root)
+        .record_prepared(RecordPreparedInput {
+            session_id: "conc-s1",
+            agent: "codex",
+            source_path: &src1,
+            artifact_bytes: b"{\"role\":\"user\",\"content\":\"one\"}\n",
+            report_bytes: b"{}",
+            archive_sha256: Some(&sha1),
+            event_count: 1,
+            omission_counts: BTreeMap::new(),
+            finding_counts: BTreeMap::new(),
+            project: Some(&proj),
+        })
+        .expect("record ws1");
+    Workspace::new(&ws2_root)
+        .record_prepared(RecordPreparedInput {
+            session_id: "conc-s2",
+            agent: "codex",
+            source_path: &src2,
+            artifact_bytes: b"{\"role\":\"user\",\"content\":\"two\"}\n",
+            report_bytes: b"{}",
+            archive_sha256: Some(&sha2),
+            event_count: 1,
+            omission_counts: BTreeMap::new(),
+            finding_counts: BTreeMap::new(),
+            project: Some(&proj),
+        })
+        .expect("record ws2");
+
+    // 1. Spawn two concurrent `workspace reject` processes sharing XDG_STATE_HOME.
+    let mut c1 = Command::new(bin)
+        .env("XDG_STATE_HOME", &state_home)
+        .args([
+            "workspace",
+            "reject",
+            "conc-s1",
+            "--workspace",
+            &ws1_root.to_string_lossy(),
+            "--json",
+        ])
+        .spawn()
+        .expect("spawn reject 1");
+    let mut c2 = Command::new(bin)
+        .env("XDG_STATE_HOME", &state_home)
+        .args([
+            "workspace",
+            "reject",
+            "conc-s2",
+            "--workspace",
+            &ws2_root.to_string_lossy(),
+            "--json",
+        ])
+        .spawn()
+        .expect("spawn reject 2");
+    assert!(c1.wait().expect("wait 1").success());
+    assert!(c2.wait().expect("wait 2").success());
+
+    let decisions_path = state_home.join("trace-collector/decisions.json");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&fs::read(&decisions_path).expect("read decisions"))
+            .expect("parse decisions");
+    assert!(
+        parsed["rejected_archives"].get(&sha1).is_some(),
+        "concurrent reject 1 must be preserved"
+    );
+    assert!(
+        parsed["rejected_archives"].get(&sha2).is_some(),
+        "concurrent reject 2 must be preserved"
+    );
+
+    // 2. Corrupt/truncate decisions.json -> BOTH `workspace reject` and `submit --dry-run`
+    //    must fail closed (exit 2) WITHOUT overwriting the corrupt file!
+    let corrupt_bytes = b"{\"format\":\"trace-collective/decisions/v1\",\"rejected_archives\":{";
+    fs::write(&decisions_path, corrupt_bytes).expect("write corrupt decisions");
+
+    let ws3_root = dir.path().join("ws3");
+    let sha3 = "3".repeat(64);
+    Workspace::new(&ws3_root)
+        .record_prepared(RecordPreparedInput {
+            session_id: "corrupt-s3",
+            agent: "codex",
+            source_path: &src1,
+            artifact_bytes: b"{\"role\":\"user\",\"content\":\"three\"}\n",
+            report_bytes: b"{}",
+            archive_sha256: Some(&sha3),
+            event_count: 1,
+            omission_counts: BTreeMap::new(),
+            finding_counts: BTreeMap::new(),
+            project: Some(&proj),
+        })
+        .expect("record ws3");
+
+    let rej_out = Command::new(bin)
+        .env("XDG_STATE_HOME", &state_home)
+        .args([
+            "workspace",
+            "reject",
+            "corrupt-s3",
+            "--workspace",
+            &ws3_root.to_string_lossy(),
+        ])
+        .output()
+        .expect("run reject on corrupt decisions");
+    assert_eq!(
+        rej_out.status.code(),
+        Some(2),
+        "reject on corrupt decisions.json must fail closed with exit 2"
+    );
+    assert_eq!(
+        fs::read(&decisions_path).expect("read corrupt decisions after reject"),
+        corrupt_bytes,
+        "corrupt decisions.json must NEVER be overwritten or reset"
+    );
+
+    // Build a real clean archive and verify `submit --dry-run` also fails closed on corrupt decisions.json.
+    let out_clean = dir.path().join("clean_out");
+    let raw_clean = format!(
+        "{}\n",
+        serde_json::json!({"type":"user","cwd":proj.display().to_string(),"message":{"role":"user","content":"hi"}})
+    );
+    let roots = AllowRoots::try_new(std::slice::from_ref(&proj)).expect("allow");
+    let redacted = redact_jsonl(
+        &raw_clean,
+        &src1,
+        &roots,
+        &RulesOnlyDetector,
+        RedactOptions {
+            opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+        },
+    )
+    .expect("redact");
+    let pkg = package_envelope_v1(
+        &redacted,
+        &out_clean,
+        PackageOptions {
+            emit_atif: false,
+            ..Default::default()
+        },
+    )
+    .expect("package");
+
+    let sub_out = Command::new(bin)
+        .env("XDG_STATE_HOME", &state_home)
+        .args([
+            "submit",
+            "--envelope",
+            &pkg.archive_path.to_string_lossy(),
+            "--workspace",
+            &ws3_root.to_string_lossy(),
+            "--target",
+            "hf",
+            "--hf-target",
+            "hf://datasets/example/synthetic",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run submit dry-run on corrupt decisions");
+    assert_eq!(
+        sub_out.status.code(),
+        Some(2),
+        "submit --dry-run on corrupt decisions.json must fail closed with exit 2"
+    );
+    assert_eq!(
+        fs::read(&decisions_path).expect("read corrupt decisions after submit"),
+        corrupt_bytes
+    );
+}
