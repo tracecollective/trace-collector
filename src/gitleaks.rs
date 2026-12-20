@@ -141,43 +141,7 @@ pub fn scan_directory_fail_closed(target_dir: &Path) -> Result<GitleaksScanRepor
         })?;
 
     let exit_code = output.status.code().unwrap_or(-1);
-    if exit_code != 0 && exit_code != 1 {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(CollectorError::SafetyBlock {
-            code: "gitleaks_scanner_error",
-            message: format!("Gitleaks exited with unexpected code {exit_code}: {stderr}"),
-            hint: "verify gitleaks version >= 8.18 and inspect stderr".to_owned(),
-        });
-    }
-
-    let report_bytes = fs::read(&report_path).unwrap_or_default();
-    let findings: Vec<RawGitleaksFinding> = if report_bytes.is_empty() {
-        Vec::new()
-    } else {
-        serde_json::from_slice(&report_bytes).map_err(|e| CollectorError::SafetyBlock {
-            code: "gitleaks_report_parse_error",
-            message: format!("failed to parse mandatory Gitleaks JSON report: {e}"),
-            hint: "fail-closed: refusing to emit artifact without a valid Gitleaks report"
-                .to_owned(),
-        })?
-    };
-
-    let mut rule_ids: Vec<String> = findings.into_iter().map(|f| f.rule_id).collect();
-    rule_ids.sort();
-    let finding_count = rule_ids.len();
-
-    if exit_code == 1 || finding_count > 0 {
-        let mut unique_rules = rule_ids.clone();
-        unique_rules.dedup();
-        return Err(CollectorError::SafetyBlock {
-            code: "gitleaks_findings_detected",
-            message: format!(
-                "mandatory final-byte Gitleaks scan detected {finding_count} secret finding(s) [rules: {}]; output deleted",
-                unique_rules.join(", ")
-            ),
-            hint: "redact or remove the flagged secret from the source trace before retrying `prepare`".to_owned(),
-        });
-    }
+    let rule_ids = parse_gitleaks_report(&report_path, exit_code, &output.stderr)?;
 
     Ok(GitleaksScanReport {
         binary_path: bin,
@@ -186,6 +150,76 @@ pub fn scan_directory_fail_closed(target_dir: &Path) -> Result<GitleaksScanRepor
         finding_count: 0,
         rule_ids,
     })
+}
+
+/// Parse and validate a mandatory Gitleaks JSON report file fail-closed.
+///
+/// Requires a readable, non-empty, complete JSON array (including `[]` on exit 0
+/// with 0 findings). Missing, 0-byte, malformed, or truncated reports ALWAYS fail
+/// closed with [`CollectorError::SafetyBlock`].
+fn parse_gitleaks_report(
+    report_path: &Path,
+    exit_code: i32,
+    stderr: &[u8],
+) -> Result<Vec<String>, CollectorError> {
+    if exit_code != 0 && exit_code != 1 {
+        let stderr_str = String::from_utf8_lossy(stderr).trim().to_owned();
+        return Err(CollectorError::SafetyBlock {
+            code: "gitleaks_scanner_error",
+            message: format!("Gitleaks exited with unexpected code {exit_code}: {stderr_str}"),
+            hint: "verify gitleaks version >= 8.18 and inspect stderr".to_owned(),
+        });
+    }
+
+    let report_bytes = fs::read(report_path).map_err(|e| CollectorError::SafetyBlock {
+        code: "gitleaks_report_read_error",
+        message: format!("failed to read mandatory Gitleaks JSON report: {e}"),
+        hint:
+            "fail-closed: refusing to emit artifact when Gitleaks report is missing or unreadable"
+                .to_owned(),
+    })?;
+
+    if report_bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(CollectorError::SafetyBlock {
+            code: "gitleaks_report_empty",
+            message:
+                "mandatory Gitleaks JSON report is empty (0 bytes); refusing to assume 0 findings"
+                    .to_owned(),
+            hint: "verify Gitleaks wrote a complete JSON report (`[]` when clean)".to_owned(),
+        });
+    }
+
+    let findings: Vec<RawGitleaksFinding> =
+        serde_json::from_slice(&report_bytes).map_err(|e| CollectorError::SafetyBlock {
+            code: "gitleaks_report_parse_error",
+            message: format!("failed to parse mandatory Gitleaks JSON report: {e}"),
+            hint: "fail-closed: refusing to emit artifact without a valid Gitleaks report"
+                .to_owned(),
+        })?;
+
+    let mut rule_ids: Vec<String> = findings.into_iter().map(|f| f.rule_id).collect();
+    rule_ids.sort();
+    let finding_count = rule_ids.len();
+
+    if exit_code == 1 || finding_count > 0 {
+        let mut unique_rules = rule_ids.clone();
+        unique_rules.dedup();
+        let rules_label = if unique_rules.is_empty() {
+            "unknown".to_owned()
+        } else {
+            unique_rules.join(", ")
+        };
+        return Err(CollectorError::SafetyBlock {
+            code: "gitleaks_findings_detected",
+            message: format!(
+                "mandatory final-byte Gitleaks scan detected {finding_count} secret finding(s) [rules: {rules_label}]; output deleted"
+            ),
+            hint: "redact or remove the flagged secret from the source trace before retrying `prepare`"
+                .to_owned(),
+        });
+    }
+
+    Ok(rule_ids)
 }
 
 fn verify_scan_dir_clean(dir: &Path) -> Result<(), CollectorError> {
@@ -247,6 +281,84 @@ mod tests {
             err,
             CollectorError::SafetyBlock {
                 code: "gitleaks_override_file_rejected",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn gitleaks_report_parser_fails_closed_on_missing_empty_malformed_and_failed_reports() {
+        let dir = tempdir().expect("tempdir");
+
+        // 1. Missing report file on exit 0 -> fail closed
+        let missing = dir.path().join("does-not-exist.json");
+        let err = parse_gitleaks_report(&missing, 0, b"").expect_err("missing report must fail");
+        assert!(matches!(
+            err,
+            CollectorError::SafetyBlock {
+                code: "gitleaks_report_read_error",
+                ..
+            }
+        ));
+
+        // 2. Empty 0-byte report on exit 0 -> fail closed
+        let empty = dir.path().join("empty.json");
+        fs::write(&empty, b"").expect("write empty");
+        let err = parse_gitleaks_report(&empty, 0, b"").expect_err("empty report must fail");
+        assert!(matches!(
+            err,
+            CollectorError::SafetyBlock {
+                code: "gitleaks_report_empty",
+                ..
+            }
+        ));
+
+        // 3. Malformed/truncated JSON report on exit 0 -> fail closed
+        let bad = dir.path().join("truncated.json");
+        fs::write(&bad, b"[{\"RuleID\":\"generic").expect("write bad");
+        let err = parse_gitleaks_report(&bad, 0, b"").expect_err("malformed report must fail");
+        assert!(matches!(
+            err,
+            CollectorError::SafetyBlock {
+                code: "gitleaks_report_parse_error",
+                ..
+            }
+        ));
+
+        // 4. Unexpected scanner exit code (2) -> fail closed
+        let clean = dir.path().join("clean.json");
+        fs::write(&clean, b"[]\n").expect("write clean");
+        let err = parse_gitleaks_report(&clean, 2, b"boom").expect_err("exit 2 must fail");
+        assert!(matches!(
+            err,
+            CollectorError::SafetyBlock {
+                code: "gitleaks_scanner_error",
+                ..
+            }
+        ));
+
+        // 5. Exit code 1 even with empty array -> fail closed
+        let err = parse_gitleaks_report(&clean, 1, b"").expect_err("exit 1 must fail");
+        assert!(matches!(
+            err,
+            CollectorError::SafetyBlock {
+                code: "gitleaks_findings_detected",
+                ..
+            }
+        ));
+
+        // 6. Valid empty JSON array `[]` on exit 0 -> pass
+        let rules = parse_gitleaks_report(&clean, 0, b"").expect("valid empty array passes");
+        assert!(rules.is_empty());
+
+        // 7. Valid findings JSON on exit 0 -> fail closed
+        let finding = dir.path().join("finding.json");
+        fs::write(&finding, b"[{\"RuleID\":\"github-pat\"}]\n").expect("write finding");
+        let err = parse_gitleaks_report(&finding, 0, b"").expect_err("findings must fail");
+        assert!(matches!(
+            err,
+            CollectorError::SafetyBlock {
+                code: "gitleaks_findings_detected",
                 ..
             }
         ));

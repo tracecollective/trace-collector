@@ -177,6 +177,12 @@ pub trait PiiDetector: Send + Sync {
     /// Human-readable detector identifier.
     fn name(&self) -> &'static str;
 
+    /// Verified on-disk model digest (e.g. `sha256:<hex>`) if a neural model was
+    /// loaded and hashed from disk, or `None` for rules-only detectors.
+    fn verified_model_revision(&self) -> Option<String> {
+        None
+    }
+
     /// Detect spans across a batch of strings (enabling cross-event window batching).
     ///
     /// # Errors
@@ -213,6 +219,7 @@ pub struct Eg2CpuDetector {
     head: TokenHead,
     tokenizer: TokenizerBackend,
     model_dir: PathBuf,
+    verified_model_digest: String,
 }
 
 impl std::fmt::Debug for Eg2CpuDetector {
@@ -254,12 +261,12 @@ impl Eg2CpuDetector {
             .map_err(|e| CollectorError::Detector(format!("failed to load TokenHead: {e}")))?;
 
         let eg2tok_path = model_dir.join("tokenizer.eg2tok");
-        let tokenizer =
+        let (tokenizer, tok_filename) =
             if eg2tok_path.is_file() && std::env::var("EG2_FAST_TOK").as_deref() != Ok("0") {
                 let fast = FastTokenizer::load(&eg2tok_path, SEQ_LEN).map_err(|e| {
                     CollectorError::Detector(format!("failed to load tokenizer.eg2tok: {e}"))
                 })?;
-                TokenizerBackend::Fast(fast)
+                (TokenizerBackend::Fast(fast), "tokenizer.eg2tok")
             } else {
                 let tok_path = model_dir.join("tokenizer.json");
                 let mut hf = tokenizers::Tokenizer::from_file(&tok_path).map_err(|e| {
@@ -273,14 +280,17 @@ impl Eg2CpuDetector {
                 .map_err(|e| {
                     CollectorError::Detector(format!("failed to configure truncation: {e}"))
                 })?;
-                TokenizerBackend::Hf(Box::new(hf))
+                (TokenizerBackend::Hf(Box::new(hf)), "tokenizer.json")
             };
+
+        let verified_model_digest = compute_verified_model_digest(model_dir, tok_filename)?;
 
         Ok(Self {
             model,
             head,
             tokenizer,
             model_dir: model_dir.to_path_buf(),
+            verified_model_digest,
         })
     }
 
@@ -363,9 +373,60 @@ impl Eg2CpuDetector {
     }
 }
 
+/// Compute a deterministic SHA-256 bundle digest over the actual verified on-disk
+/// model files (`config.json`, `head.safetensors`, `model.safetensors`, and active
+/// tokenizer file) so receipts never emit an unverified hardcoded revision string.
+fn compute_verified_model_digest(
+    model_dir: &Path,
+    tokenizer_filename: &str,
+) -> Result<String, CollectorError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut files = vec![
+        "config.json",
+        "head.safetensors",
+        "model.safetensors",
+        tokenizer_filename,
+    ];
+    files.sort_unstable();
+
+    let mut manifest_hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    for name in files {
+        let path = model_dir.join(name);
+        let mut f = std::fs::File::open(&path).map_err(|e| {
+            CollectorError::Detector(format!(
+                "failed to verify model file {} on disk: {e}",
+                path.display()
+            ))
+        })?;
+        let mut file_hasher = Sha256::new();
+        loop {
+            let n = f.read(&mut buf).map_err(|e| {
+                CollectorError::Detector(format!("failed reading model file {name}: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            file_hasher.update(&buf[..n]);
+        }
+        let file_hex = format!("{:x}", file_hasher.finalize());
+        manifest_hasher.update(file_hex.as_bytes());
+        manifest_hasher.update(b"  ");
+        manifest_hasher.update(name.as_bytes());
+        manifest_hasher.update(b"\n");
+    }
+    Ok(format!("sha256:{:x}", manifest_hasher.finalize()))
+}
+
 impl PiiDetector for Eg2CpuDetector {
     fn name(&self) -> &'static str {
         "eg2cpu-int8-g64+rules"
+    }
+
+    fn verified_model_revision(&self) -> Option<String> {
+        Some(self.verified_model_digest.clone())
     }
 
     fn detect_batch(&self, texts: &[&str]) -> Result<Vec<Vec<Span>>, CollectorError> {
@@ -466,6 +527,28 @@ fn decode_bio_spans(tags: &[u32], offsets: &[(usize, usize)], text: &str) -> Vec
             {
                 s.end -= 1;
             }
+        } else if !s.label.is_secret() {
+            // Snap subword token boundaries to full ASCII alphanumeric word boundaries
+            // so BPE/SentencePiece splits (e.g. postal code `9|4043` or surname subwords)
+            // never leak trailing/leading fragments.
+            while s.start > 0
+                && let Some(ch) = text[..s.start].chars().next_back()
+                && ch.is_ascii_alphanumeric()
+            {
+                s.start -= ch.len_utf8();
+            }
+            while s.end < text.len()
+                && let Some(ch) = text[s.end..].chars().next()
+                && ch.is_ascii_alphanumeric()
+            {
+                s.end += ch.len_utf8();
+            }
+            // If a PERSON span covers a capitalized given name and is immediately followed
+            // by a single space + capitalized surname token, complete the full name span
+            // so the surname is never left behind.
+            if s.label == SpanLabel::Person {
+                s.end = extend_person_surname(text, s.start, s.end);
+            }
         }
 
         if let Some(last) = out.last_mut()
@@ -476,9 +559,122 @@ fn decode_bio_spans(tags: &[u32], offsets: &[(usize, usize)], text: &str) -> Vec
             last.end = last.end.max(s.end);
             continue;
         }
+        // Merge adjacent same-label ADDRESS spans separated only by address punctuation/whitespace
+        // (e.g. `, `, `\n`, ` `) or adjacent PERSON spans separated by a single space.
+        if let Some(last) = out.last_mut()
+            && last.label == s.label
+            && s.start >= last.end
+        {
+            let gap = &text[last.end..s.start];
+            let merge_address = last.label == SpanLabel::Address
+                && gap.len() <= 6
+                && gap
+                    .chars()
+                    .all(|c| matches!(c, ' ' | '\t' | ',' | ';' | '\n' | '\r'))
+                && gap.chars().filter(|&c| c == '\n').count() <= 1;
+            let merge_person = last.label == SpanLabel::Person && gap == " ";
+            if merge_address || merge_person {
+                last.end = last.end.max(s.end);
+                continue;
+            }
+        }
         out.push(s);
     }
     out
+}
+
+/// If `text[start..end]` is a single capitalized ASCII word (a given name) and is
+/// immediately followed by a single space and a capitalized surname token `[A-Z][a-z]{1,24}`
+/// (not a code symbol or common non-surname English word), return the extended end offset.
+fn extend_person_surname(text: &str, start: usize, end: usize) -> usize {
+    let prefix = &text[start..end];
+    if prefix.is_empty()
+        || prefix.contains(char::is_whitespace)
+        || !prefix
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+    {
+        return end;
+    }
+    let rest = &text[end..];
+    let Some(after_space) = rest.strip_prefix(' ') else {
+        return end;
+    };
+    let word_len = after_space
+        .bytes()
+        .take_while(u8::is_ascii_alphabetic)
+        .count();
+    if !(2..=24).contains(&word_len) {
+        return end;
+    }
+    let word = &after_space[..word_len];
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return end;
+    };
+    if !first.is_ascii_uppercase() || !chars.all(|c| c.is_ascii_lowercase()) {
+        return end;
+    }
+    // Never swallow code symbols/method calls (e.g. `Foo(`, `Foo::`, `Foo_bar`, `Foo.bar`).
+    let next_byte = after_space.as_bytes().get(word_len).copied();
+    if matches!(next_byte, Some(b'(' | b'_' | b'/' | b'\\' | b'=')) {
+        return end;
+    }
+    if next_byte == Some(b':') && after_space.as_bytes().get(word_len + 1) == Some(&b':') {
+        return end;
+    }
+    if matches!(
+        word,
+        "The"
+            | "This"
+            | "That"
+            | "These"
+            | "Those"
+            | "From"
+            | "For"
+            | "With"
+            | "About"
+            | "Into"
+            | "Over"
+            | "Under"
+            | "After"
+            | "Before"
+            | "During"
+            | "Please"
+            | "Contact"
+            | "Email"
+            | "Phone"
+            | "Call"
+            | "User"
+            | "Assistant"
+            | "System"
+            | "Error"
+            | "Warning"
+            | "Note"
+            | "Monday"
+            | "Tuesday"
+            | "Wednesday"
+            | "Thursday"
+            | "Friday"
+            | "Saturday"
+            | "Sunday"
+            | "January"
+            | "February"
+            | "March"
+            | "April"
+            | "May"
+            | "June"
+            | "July"
+            | "August"
+            | "September"
+            | "October"
+            | "November"
+            | "December"
+    ) {
+        return end;
+    }
+    end + 1 + word_len
 }
 
 fn is_stop_left(ch: char) -> bool {
@@ -663,6 +859,51 @@ mod tests {
 
         let found_primary = resolve_model_dir_with_bases(None, &[], &[cache_root]);
         assert_eq!(found_primary.as_deref(), Some(primary.as_path()));
+    }
+
+    #[test]
+    fn decode_bio_spans_completes_subword_zip_adjacent_address_and_surname_generalization() {
+        // 1. Subword split on postal code (`8|5004`) + adjacent ADDRESS spans across newline/comma.
+        let addr_text = "Ship to 410 Cedar Ave\nPhoenix, AZ 85004 today";
+        let s1 = addr_text.find("410 Cedar Ave").expect("s1");
+        let e1 = s1 + "410 Cedar Ave".len();
+        let s2 = addr_text.find("Phoenix").expect("s2");
+        let e2 = s2 + "Phoenix".len();
+        let s3 = addr_text.find("AZ").expect("s3");
+        let e3 = s3 + "AZ".len();
+        let s4 = addr_text.find("5004").expect("s4"); // clipped leading '8'
+        let e4 = s4 + "5004".len();
+        // ADDRESS is index 1 in EGEMMA_LABELS -> B-ADDRESS = 3
+        let spans = decode_bio_spans(
+            &[3, 3, 3, 3],
+            &[(s1, e1), (s2, e2), (s3, e3), (s4, e4)],
+            addr_text,
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            &addr_text[spans[0].start..spans[0].end],
+            "410 Cedar Ave\nPhoenix, AZ 85004"
+        );
+
+        // 2. Capitalized given name followed by capitalized surname token (`Marcus Holloway`)
+        let person_text = "Assigned to Marcus Holloway for review.";
+        let ps = person_text.find("Marcus").expect("ps");
+        let pe = ps + "Marcus".len();
+        // PERSON is index 0 -> B-PERSON = 1
+        let p_spans = decode_bio_spans(&[1], &[(ps, pe)], person_text);
+        assert_eq!(p_spans.len(), 1);
+        assert_eq!(
+            &person_text[p_spans[0].start..p_spans[0].end],
+            "Marcus Holloway"
+        );
+
+        // 3. Does NOT swallow code calls or non-surname stopwords (`Marcus Call(` / `Marcus Please`).
+        let code_text = "Owner Marcus Please check Marcus Builder(x)";
+        let c1 = code_text.find("Marcus").expect("c1");
+        let c2 = code_text.rfind("Marcus").expect("c2");
+        let c_spans = decode_bio_spans(&[1, 1], &[(c1, c1 + 6), (c2, c2 + 6)], code_text);
+        assert_eq!(&code_text[c_spans[0].start..c_spans[0].end], "Marcus");
+        assert_eq!(&code_text[c_spans[1].start..c_spans[1].end], "Marcus");
     }
 
     #[test]

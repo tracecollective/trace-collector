@@ -47,3 +47,8 @@ jobs:
 
       - name: Run test suite
         run: cargo test --workspace
+
+      - name: Build release binary & run packaged-binary smoke gate
+        run: |
+          cargo build --release --locked --bin trace-collector
+          ./scripts/smoke-packaged-binary.sh target/release/trace-collector

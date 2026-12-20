@@ -819,10 +819,11 @@ async fn ensure_hf_target_visibility(
 
         let (create_url, create_body) = match config.target.surface {
             HfSurface::Bucket => (
-                format!("{origin}/api/buckets"),
+                format!(
+                    "{origin}/api/buckets/{}/{}",
+                    config.target.owner, config.target.name
+                ),
                 serde_json::to_vec(&json!({
-                    "owner": config.target.owner,
-                    "name": config.target.name,
                     "private": private_flag,
                 }))?,
             ),
@@ -880,57 +881,17 @@ async fn ensure_hf_target_visibility(
 async fn upload_to_hf_bucket(
     config: &HfUploadConfig,
     _plan: &HfUploadPlan,
-    prepared: &[HfPreparedMember],
-    visibility: HfVisibility,
-    hf_token: &str,
-    transport: &Arc<dyn HttpTransport>,
+    _prepared: &[HfPreparedMember],
+    _visibility: HfVisibility,
+    _hf_token: &str,
+    _transport: &Arc<dyn HttpTransport>,
 ) -> Result<HfDeliveryReceipt, CollectorError> {
-    let origin = config.hub_origin.trim_end_matches('/');
-    let mut uploaded = Vec::with_capacity(prepared.len());
-
-    for member in prepared {
-        let url = format!(
-            "{origin}/api/buckets/{}/{}/files/{}",
-            config.target.owner, config.target.name, member.remote_path
-        );
-        let mut headers = hf_auth_headers(hf_token);
-        headers.insert("Content-Type".to_owned(), "application/x-ndjson".to_owned());
-        headers.insert("Content-Length".to_owned(), member.bytes.len().to_string());
-        headers.insert("X-Checksum-Sha256".to_owned(), member.sha256.clone());
-
-        let resp = transport
-            .send(HttpRequest {
-                method: HttpMethod::Put,
-                url,
-                headers,
-                body: HttpBody::Bytes(Bytes::from(member.bytes.clone())),
-            })
-            .await?;
-
-        ensure_hf_success(&resp, "hf_bucket_upload_failed")?;
-        let viewer_url =
-            config
-                .target
-                .viewer_url(&config.hub_origin, &member.remote_path, &config.revision);
-        uploaded.push(HfUploadedFile {
-            member_id: member.member_id.clone(),
-            remote_path: member.remote_path.clone(),
-            viewer_url,
-            sha256: member.sha256.clone(),
-            byte_len: member.bytes.len(),
-            strategy: member.strategy.clone(),
-            lossless_except_privacy: member.lossless_except_privacy,
-        });
-    }
-
-    Ok(HfDeliveryReceipt {
-        surface: HfSurface::Bucket,
-        repo_id: config.target.repo_id(),
-        target_key: config.target.target_key(),
-        visibility,
-        commit_oid: None,
-        pr_url: None,
-        uploaded_files: uploaded,
+    Err(CollectorError::InvalidInput {
+        message: format!(
+            "live Hugging Face Storage Bucket upload (`hf://buckets/{}/{}`) is not yet supported (official HF Buckets require Xet `/batch` upload)",
+            config.target.owner, config.target.name
+        ),
+        hint: "use `hf://datasets/<owner>/<repo>` for non-LFS trace uploads, `--dry-run` for offline planning, or `prepare --atif` for local export".to_owned(),
     })
 }
 

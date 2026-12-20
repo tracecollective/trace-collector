@@ -1,8 +1,8 @@
 # Trace Collector
 
-Offline-first, single-binary CLI for safely redacting, reviewing, exporting (**ATIF v2.0** & **`envelope-v1`**), and sharing coding-agent traces directly to **Hugging Face** (Storage Buckets & Datasets).
+Offline-first, single-binary CLI for safely redacting, reviewing, exporting (**ATIF v2.0** & **`envelope-v1`**), and sharing coding-agent traces to **Hugging Face Datasets** (non-LFS direct commits, private by default).
 
-*(The hosted Trace Collective public archive is coming soon — `--target tc` is currently feature-flagged behind `--experimental-tc-server` for local/staging testing.)*
+*(The hosted Trace Collective public archive is coming soon — `--target tc` is currently feature-flagged behind `--experimental-tc-server` for local/staging testing. Hugging Face Storage Buckets `hf://buckets/...` currently support `--dry-run` planning only until Xet `/batch` upload is implemented.)*
 
 ## Install
 
@@ -50,26 +50,34 @@ trace-collector prepare \
 # 5. Review masked-by-default before sharing
 trace-collector review ./prepared
 
-# 6. Dry-run Hugging Face delivery (validates archive + Gitleaks without reading credentials)
+# 6. Dry-run Hugging Face delivery (validates archive, review holds, and Gitleaks without reading credentials)
 trace-collector submit \
   --envelope ./prepared/<id>.tc.tar.zst \
   --target hf \
-  --hf-target hf://buckets/<owner>/<bucket> \
+  --hf-target hf://datasets/<owner>/<repo> \
   --dry-run --json
 ```
 
 ### Prerequisites (`gitleaks` & Offline PII Weights)
 
 - **Gitleaks (mandatory):** Installed automatically via Homebrew, or install via `brew install gitleaks` / [github.com/gitleaks/gitleaks](https://github.com/gitleaks/gitleaks). There is no `--skip-gitleaks` flag.
-- **Offline PII/secret weights:** Place `nekomimi-llc/egemma-pii-secrets` (`model.safetensors`, `head.safetensors`, `config.json`, and `tokenizer.eg2tok` / `tokenizer.json`) in `~/.cache/trace-collective/egemma-pii-secrets`, or set `TRACE_COLLECTOR_MODEL_DIR` / pass `--model-dir`.
+- **Offline PII/secret weights (required for `prepare`):** Download `nekomimi-llc/egemma-pii-secrets` (`model.safetensors`, `head.safetensors`, `config.json`, and `tokenizer.eg2tok` or `tokenizer.json`) into `~/.cache/trace-collective/egemma-pii-secrets`, or pass `--model-dir <dir>` / set `TC_MODEL_DIR`:
+
+```bash
+hf download nekomimi-llc/egemma-pii-secrets \
+  --local-dir ~/.cache/trace-collective/egemma-pii-secrets
+```
+
+Run `trace-collector doctor --json` to verify both `gitleaks` and the offline model weights are ready.
 
 ## What Works 100% Today
 
 - **Folder-scoped discovery & provenance:** Strictly enforces `--allow-root` and `.gitignore`/`.tcignore` (best-effort provenance via `ignore`) across Claude Code, Codex, Pi, Hermes SQLite, Antigravity, and OpenCode SQLite sessions.
-- **Offline CPU redaction (`eg2cpu` INT8-G64):** Native in-process `nekomimi-llc/egemma-pii-secrets` inference with memory-mapped `FastTokenizer` (`tokenizer.eg2tok`) + linear-time deterministic rules (including recursive Base64 inner scanning and nested JSON-in-string redaction).
-- **Mandatory fail-closed Gitleaks (+ optional `standard` TruffleHog):** Scans final uncompressed outbound bytes (`data/*`, `envelope.json`, `manifest-sha256.txt`, `.atif.jsonl`) with `--ignore-gitleaks-allow` and scrubbed `GITLEAKS_CONFIG*` env vars. Failed or blocked runs delete all temporary artifacts.
-- **Native-primary `envelope-v1` + ATIF v2.0 export:** Emits deterministic BagIt-inspired `.tc.tar.zst` (`zstd -3 --long=27`) and optional ATIF v2.0 `.atif.jsonl` with per-step `modified_fields`.
-- **Direct Hugging Face sharing (`--target hf`):** Upload cleared traces directly to Hugging Face Storage Buckets (`hf://buckets/...`) or Datasets (`hf://datasets/...`), `private` by default with explicit consent flags and zero private receipt leakage.
+- **Offline CPU redaction (`eg2cpu` INT8-G64):** Native in-process `nekomimi-llc/egemma-pii-secrets` inference with memory-mapped `FastTokenizer` (`tokenizer.eg2tok`) + linear-time deterministic rules (including recursive Base64 inner scanning, nested JSON-in-string redaction, per-session ID pseudonymization, and repeated-string deduplication).
+- **Mandatory fail-closed Gitleaks (+ optional `standard` TruffleHog):** Scans final uncompressed outbound bytes (`data/*`, `envelope.json`, `manifest-sha256.txt`, `.atif.jsonl`) with `--ignore-gitleaks-allow`, scrubbed `GITLEAKS_CONFIG*` env vars, and strict JSON report validation. Failed or blocked runs delete all temporary artifacts.
+- **Archive-bound review holds & rejections:** Ignored-file holds and workspace rejections bind to the exact `.tc.tar.zst` SHA-256 revision and fail closed on both `submit` and `submit --dry-run` until explicitly approved (`workspace approve --archive-sha256 <sha>`). Mandatory Gitleaks holds can never be overridden.
+- **Native-primary `envelope-v1` + official ATIF v2.0.0 export:** Emits deterministic BagIt-inspired `.tc.tar.zst` (`zstd -3 --long=27`) and optional ATIF v2.0.0 `.atif.jsonl` validated against `atif[pydantic]==2.0.0`.
+- **Direct Hugging Face Datasets sharing (`--target hf`):** Upload cleared non-LFS traces to Hugging Face Datasets (`hf://datasets/<owner>/<repo>`), `private` by default with explicit consent flags and zero private receipt leakage. (`hf://buckets/...` currently supports `--dry-run` planning only; live Xet `/batch` bucket uploads are not yet supported.)
 - **Incremental workspace & masked review TUI:** `workspace list|grep|reject` (searches prepared bytes only) and recall-first, masked-by-default `ratatui` `review` TUI.
 - **Hosted Trace Collective archive (coming soon):** `--target tc` / `--target both` is feature-flagged behind `--experimental-tc-server` (or `TC_ENABLE_HOSTED_TARGET=1`) for local/staging server testing.
 

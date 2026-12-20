@@ -20,6 +20,7 @@ use crate::upload_hf::{
 use crate::upload_tc::{
     TcSubmissionReceipt, TcUploadConfig, TcUploadPlan, plan_tc_upload, upload_to_tc,
 };
+use crate::workspace::Workspace;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -238,6 +239,19 @@ pub async fn execute_submit(
     // Step 1: Verify frozen envelope-v1 archive + mandatory Gitleaks (+ profile TruffleHog).
     let envelope =
         inspect_envelope_archive(&request.archive_path, request.credential_profile, &[])?;
+
+    // Step 1b: Enforce workspace review holds, permanent rejections, and mandatory Gitleaks
+    // holds bound to this exact archive SHA-256 revision (both live `submit` AND `--dry-run`).
+    let primary_sha = envelope
+        .members
+        .iter()
+        .find(|m| m.role == "primary_session")
+        .map(|m| m.sha256.as_str());
+    Workspace::new(&request.workspace_dir).check_delivery_allowed(
+        &envelope.compressed_sha256,
+        primary_sha,
+        envelope.has_ignored_file_omission,
+    )?;
 
     // Step 2: Dry-run path — zero credential reads, zero network calls.
     if request.mode == SubmitMode::DryRun {

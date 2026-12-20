@@ -588,7 +588,17 @@ pub fn load_review_target(
 ) -> Result<ReviewSession, CollectorError> {
     let candidate = Path::new(target);
 
-    // 1. Direct prepared file path (.jsonl or .json).
+    // 1a. Direct frozen `.tc.tar.zst` envelope-v1 archive.
+    if candidate.is_file()
+        && candidate
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".tc.tar.zst"))
+    {
+        return load_review_from_envelope_archive(candidate);
+    }
+
+    // 1b. Direct prepared file path (.jsonl or .json).
     if candidate.is_file() {
         let raw = fs::read_to_string(candidate).map_err(|e| CollectorError::io(candidate, e))?;
         let sha = sha256_hex(raw.as_bytes());
@@ -632,7 +642,7 @@ pub fn load_review_target(
         });
     }
 
-    // 2. Workspace directory: pick held sessions first (recall-first), then ready.
+    // 2a. Workspace directory: pick held sessions first (recall-first), then ready.
     if candidate.is_dir() && candidate.join("state.json").is_file() {
         let dir_ws = Workspace::new(candidate);
         let mut sessions =
@@ -652,6 +662,45 @@ pub fn load_review_target(
             pa.cmp(&pb).then_with(|| a.session_id.cmp(&b.session_id))
         });
         return load_review_target(&sessions[0].session_id, candidate);
+    }
+
+    // 2b. Prepared output directory (e.g. `review ./prepared` from `prepare --out ./prepared`
+    //     without `--workspace`): pick the `.tc.tar.zst` archive (or `.jsonl` fallback).
+    if candidate.is_dir() {
+        let mut archives: Vec<PathBuf> = Vec::new();
+        let mut jsonls: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(candidate)
+            .map_err(|e| CollectorError::io(candidate, e))?
+            .filter_map(Result::ok)
+        {
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || !p.is_file() {
+                continue;
+            }
+            if name.ends_with(".tc.tar.zst") {
+                archives.push(p);
+            } else if name.ends_with(".jsonl") && !name.ends_with(".atif.jsonl") {
+                jsonls.push(p);
+            }
+        }
+        archives.sort();
+        if let Some(archive) = archives.into_iter().next() {
+            return load_review_from_envelope_archive(&archive);
+        }
+        jsonls.sort();
+        if let Some(jsonl) = jsonls.into_iter().next() {
+            return load_review_target(&jsonl.to_string_lossy(), workspace_root);
+        }
+        return Err(CollectorError::InvalidInput {
+            message: format!(
+                "no prepared `.tc.tar.zst` archive or workspace state found in {}",
+                candidate.display()
+            ),
+            hint: "run `trace-collector prepare --out <dir> ...` first, or pass a `.tc.tar.zst` archive or workspace session ID".to_owned(),
+        });
     }
 
     // 3. Workspace session ID.
@@ -684,6 +733,114 @@ pub fn load_review_target(
         prepared_path: resolved.prepared_path,
         session_id: Some(record.session_id),
         workspace: Some(ws),
+        reveal: false,
+        filter_mode: FilterMode::All,
+        selected: 0,
+        status_message: String::new(),
+        rejected: false,
+    })
+}
+
+/// Load a masked-by-default [`ReviewSession`] directly from a frozen `.tc.tar.zst`
+/// `envelope-v1` archive (offline, read-only, without requiring `--workspace`).
+fn load_review_from_envelope_archive(archive_path: &Path) -> Result<ReviewSession, CollectorError> {
+    use std::io::Read as _;
+
+    let compressed = fs::read(archive_path).map_err(|e| CollectorError::io(archive_path, e))?;
+    let archive_sha = sha256_hex(&compressed);
+
+    let mut decoder = zstd::stream::read::Decoder::new(&compressed[..])
+        .map_err(|e| CollectorError::io(archive_path, e))?;
+    decoder
+        .window_log_max(crate::envelope::ZSTD_WINDOW_LOG)
+        .map_err(|e| CollectorError::io(archive_path, e))?;
+    let mut tar_bytes = Vec::new();
+    decoder
+        .read_to_end(&mut tar_bytes)
+        .map_err(|e| CollectorError::io(archive_path, e))?;
+
+    let mut archive = tar::Archive::new(&tar_bytes[..]);
+    let mut envelope_json: Option<Value> = None;
+    let mut primary_raw: Option<String> = None;
+
+    for entry_res in archive
+        .entries()
+        .map_err(|e| CollectorError::io(archive_path, e))?
+    {
+        let mut entry = entry_res.map_err(|e| CollectorError::io(archive_path, e))?;
+        let path_str = entry
+            .path()
+            .map_err(|e| CollectorError::io(archive_path, e))?
+            .to_string_lossy()
+            .into_owned();
+        if path_str == "envelope.json" {
+            let mut buf = Vec::new();
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| CollectorError::io(archive_path, e))?;
+            envelope_json = serde_json::from_slice(&buf).ok();
+        } else if path_str == "data/m001-primary.jsonl" {
+            let mut buf = String::new();
+            entry
+                .read_to_string(&mut buf)
+                .map_err(|e| CollectorError::io(archive_path, e))?;
+            primary_raw = Some(buf);
+        }
+    }
+
+    let raw = primary_raw.ok_or_else(|| CollectorError::InvalidInput {
+        message: format!(
+            "archive {} does not contain data/m001-primary.jsonl",
+            archive_path.display()
+        ),
+        hint: "pass a valid envelope-v1 `.tc.tar.zst` archive produced by `prepare`".to_owned(),
+    })?;
+
+    let mut omission_counts = BTreeMap::new();
+    let mut hold_reasons = Vec::new();
+    let mut envelope_agent = None;
+    if let Some(env) = &envelope_json {
+        if let Some(h) = env.get("primary_harness").and_then(Value::as_str) {
+            envelope_agent = Some(h.to_owned());
+        }
+        if let Some(arr) = env.get("omissions").and_then(Value::as_array) {
+            for item in arr {
+                if let (Some(cat), Some(cnt)) = (
+                    item.get("category").and_then(Value::as_str),
+                    item.get("count").and_then(Value::as_u64),
+                ) && cnt > 0
+                {
+                    let count = usize::try_from(cnt).unwrap_or(usize::MAX);
+                    omission_counts.insert(cat.to_owned(), count);
+                    if cat == "ignored_file" {
+                        hold_reasons.push("ignored_file_reference_omitted".to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let (detected_agent, events) = parse_events_from_prepared(&raw, &[], false);
+    let agent = envelope_agent.unwrap_or(detected_agent);
+    let title = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("prepared.tc.tar.zst")
+        .to_owned();
+
+    Ok(ReviewSession {
+        title,
+        agent,
+        artifact_sha256: Some(archive_sha),
+        events,
+        hold_reasons,
+        gitleaks_held: false,
+        omission_counts,
+        finding_counts: BTreeMap::new(),
+        dismissed_findings: Vec::new(),
+        prepared_path: Some(archive_path.to_path_buf()),
+        session_id: None,
+        workspace: None,
         reveal: false,
         filter_mode: FilterMode::All,
         selected: 0,

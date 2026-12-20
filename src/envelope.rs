@@ -81,6 +81,7 @@ pub struct VerifiedEnvelope {
     pub compressed_sha256: String,
     pub compressed_bytes: u64,
     pub uncompressed_bytes: u64,
+    pub has_ignored_file_omission: bool,
     pub members: Vec<VerifiedMember>,
     pub gitleaks: GitleaksScanReport,
     pub trufflehog: TrufflehogScanReport,
@@ -192,6 +193,7 @@ pub fn package_envelope_v1(
         let deriv_dir = data_dir.join("derivatives");
         fs::create_dir_all(&deriv_dir).map_err(|e| CollectorError::io(&deriv_dir, e))?;
         let atif_text = render_atif_v2_jsonl(trace, &envelope_id)?;
+        let atif_record_count = atif_text.lines().count();
         let atif_bytes = atif_text.into_bytes();
         let atif_rel = "data/derivatives/m001-atif.jsonl";
         let atif_stage = stage_root.join(atif_rel);
@@ -206,7 +208,7 @@ pub fn package_envelope_v1(
             media_type: "application/x-ndjson".to_owned(),
             member_id: "m002".to_owned(),
             path: atif_rel.to_owned(),
-            record_count: 2,
+            record_count: atif_record_count,
             role: "derivative_atif".to_owned(),
             sha256: atif_sha,
             source_format: "atif-v2.0-jsonl".to_owned(),
@@ -306,6 +308,7 @@ pub fn package_envelope_v1(
     let client_manifest = build_client_pipeline_manifest(
         &archive_sha256,
         egemma_ran,
+        trace.verified_model_revision.as_deref(),
         &gitleaks_report.version,
         trufflehog_ran,
     )?;
@@ -572,6 +575,11 @@ pub fn inspect_envelope_archive(
     let gitleaks = scan_directory_fail_closed(scan_stage.path())?;
     let trufflehog = scan_directory_with_profile(scan_stage.path(), profile)?;
 
+    let has_ignored_file_omission = manifest
+        .omissions
+        .iter()
+        .any(|o| o.category == "ignored_file" && o.count > 0);
+
     Ok(VerifiedEnvelope {
         archive_path: archive_path.to_path_buf(),
         envelope_id: manifest.envelope_id,
@@ -580,6 +588,7 @@ pub fn inspect_envelope_archive(
         compressed_sha256,
         compressed_bytes,
         uncompressed_bytes: uncompressed_total,
+        has_ignored_file_omission,
         members: verified_members,
         gitleaks,
         trufflehog,

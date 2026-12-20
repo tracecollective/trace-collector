@@ -70,6 +70,7 @@ pub struct RedactedTrace {
     pub held_for_review: bool,
     pub opaque_ciphertext_policy: OpaqueCiphertextPolicy,
     pub detector_name: &'static str,
+    pub verified_model_revision: Option<String>,
     pub scanned_string_leaves: usize,
 }
 
@@ -226,15 +227,17 @@ pub fn redact_jsonl(
     let mut held_for_review = false;
     let mut leaves: Vec<LeafEntry> = Vec::new();
     let mut nested_docs: Vec<NestedDoc> = Vec::new();
+    let session_id_salt = uuid::Uuid::new_v4().as_bytes().to_vec();
 
     // Pass 1: Structural traversal (handling opaque ciphertext, ignored files,
-    // numeric PII scalars, and recursive nested JSON-in-string decoding).
+    // numeric PII scalars, per-session ID pseudonymization, and recursive nested JSON-in-string decoding).
     for (rec_idx, record) in records.iter_mut().enumerate() {
         let mut ctx = WalkContext {
             rec_idx,
             allow_roots,
             session_cwd: session_cwd.as_deref(),
             opaque_policy: opts.opaque_ciphertext,
+            session_id_salt: &session_id_salt,
             omissions: &mut omissions,
             modifications: &mut per_record_modifications[rec_idx],
             held_for_review: &mut held_for_review,
@@ -393,6 +396,7 @@ pub fn redact_jsonl(
         held_for_review,
         opaque_ciphertext_policy: opts.opaque_ciphertext,
         detector_name: detector.name(),
+        verified_model_revision: detector.verified_model_revision(),
         scanned_string_leaves: leaves.len(),
     })
 }
@@ -402,6 +406,7 @@ struct WalkContext<'a> {
     allow_roots: &'a AllowRoots,
     session_cwd: Option<&'a Path>,
     opaque_policy: OpaqueCiphertextPolicy,
+    session_id_salt: &'a [u8],
     omissions: &'a mut BTreeMap<String, usize>,
     modifications: &'a mut BTreeMap<String, FieldModification>,
     held_for_review: &'a mut bool,
@@ -523,6 +528,10 @@ fn walk_collect(
                     OpaqueCiphertextPolicy::Retain => {}
                 }
                 return mutated;
+            }
+            if is_pseudonymized_id_key(key_name) && is_safe_metadata_identifier(s) {
+                *s = pseudonymize_source_id(ctx.session_id_salt, s);
+                return true;
             }
             if is_structural_metadata_key(key_name) && is_safe_metadata_identifier(s) {
                 return false;
@@ -756,18 +765,15 @@ fn is_opaque_ciphertext_field(key_name: Option<&str>, pointer: &str) -> bool {
     false
 }
 
-fn is_structural_metadata_key(key_name: Option<&str>) -> bool {
+/// Stable source identifier keys that are deterministically pseudonymized per
+/// prepared session (`id_<16-hex>`) when their values look like normal identifiers.
+/// Preserves intra-trace parent/child/call-graph referential integrity without
+/// exposing raw source UUIDs/session/response IDs across releases.
+fn is_pseudonymized_id_key(key_name: Option<&str>) -> bool {
     matches!(
         key_name,
         Some(
-            "type"
-                | "role"
-                | "timestamp"
-                | "created_at"
-                | "updated_at"
-                | "time_created"
-                | "time_updated"
-                | "uuid"
+            "uuid"
                 | "parentUuid"
                 | "parentId"
                 | "parent_id"
@@ -788,6 +794,33 @@ fn is_structural_metadata_key(key_name: Option<&str>) -> bool {
                 | "toolCallId"
                 | "tool_use_id"
                 | "id"
+        )
+    )
+}
+
+fn pseudonymize_source_id(salt: &[u8], raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(salt);
+    hasher.update(b":");
+    hasher.update(raw.as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    format!("id_{}", &hex[..16])
+}
+
+/// Safe structural enum/model/harness keys kept verbatim when their values pass
+/// [`is_safe_metadata_identifier`] (zero deterministic `trace_rules` matches).
+fn is_structural_metadata_key(key_name: Option<&str>) -> bool {
+    matches!(
+        key_name,
+        Some(
+            "type"
+                | "role"
+                | "timestamp"
+                | "created_at"
+                | "updated_at"
+                | "time_created"
+                | "time_updated"
                 | "version"
                 | "status"
                 | "stop_reason"
@@ -1192,17 +1225,24 @@ mod tests {
         )
         .expect("redact metadata test");
 
-        // Safe structural metadata stays 100% intact even under an aggressive NER model!
+        // Safe structural model/harness/enum metadata stays 100% intact even under an aggressive NER model!
         assert_eq!(res.records[0]["harness"], "antigravity");
-        assert_eq!(res.records[0]["session_id"], "ses_01JXYZ999");
-        assert_eq!(res.records[0]["parentId"], "msg_parent_001");
-        assert_eq!(res.records[0]["responseId"], "resp_abc123");
         assert_eq!(
             res.records[0]["model"],
             "anthropic/claude-sonnet-4-20250514"
         );
         assert_eq!(res.records[0]["modelId"], "gemini-2.5-pro");
         assert_eq!(res.records[0]["finish_reason"], "end_turn");
+        // Stable source IDs are deterministically pseudonymized per session (`id_<16-hex>`),
+        // neither leaking raw source IDs nor getting over-redacted as `[REDACTED:PERSON]`.
+        for id_key in ["session_id", "parentId", "responseId"] {
+            let val = res.records[0][id_key].as_str().expect("id string");
+            assert!(
+                val.starts_with("id_") && val.len() == 19,
+                "expected pseudonymized id_<16-hex> for {id_key}, got: {val}"
+            );
+        }
+        assert_ne!(res.records[0]["session_id"], "ses_01JXYZ999");
         // Regular message content STILL goes through neural NER!
         assert_eq!(res.records[0]["content"], "[REDACTED:PERSON]");
 

@@ -57,6 +57,7 @@ fn main() {
     let mut hard_neg_fp_examples = 0usize;
     let mut hard_neg_fp_spans = 0usize;
     let mut misses: Vec<String> = Vec::new();
+    let mut partial_spans: Vec<String> = Vec::new();
 
     for (ex, pred_spans) in examples.iter().zip(preds.iter()) {
         total_preds += pred_spans.len();
@@ -119,6 +120,19 @@ fn main() {
                 } else {
                     pii_full += 1;
                 }
+            } else if has_overlap {
+                let cov: Vec<String> = pred_spans
+                    .iter()
+                    .filter(|p| p.start < ge && gs < p.end)
+                    .map(|p| format!("{:?}:{:?}", p.label, &ex.text[p.start..p.end]))
+                    .collect();
+                partial_spans.push(format!(
+                    "{}: partial {} gold={:?} pred=[{}]",
+                    ex.id,
+                    glabel,
+                    &ex.text[gs..ge],
+                    cov.join(", ")
+                ));
             }
         }
     }
@@ -150,6 +164,7 @@ fn main() {
             "hard_neg_fp_examples": format!("{hard_neg_fp_examples}/{hard_neg_total}"),
             "hard_neg_fp_spans": hard_neg_fp_spans,
             "misses": misses,
+            "partial_spans": partial_spans,
         })
     );
 }

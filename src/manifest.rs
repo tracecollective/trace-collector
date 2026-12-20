@@ -41,7 +41,7 @@ pub struct ComponentDescriptor {
     pub id: &'static str,
     pub version: String,
     pub model_id: Option<&'static str>,
-    pub model_revision: Option<&'static str>,
+    pub model_revision: Option<String>,
 }
 
 /// Single pipeline stage execution receipt.
@@ -64,6 +64,7 @@ pub struct StageReceipt {
 pub fn build_client_pipeline_manifest(
     prepared_artifact_sha256: &str,
     egemma_ran: bool,
+    verified_model_revision: Option<&str>,
     gitleaks_version: &str,
     trufflehog_ran: bool,
 ) -> Result<ClientPipelineManifest, CollectorError> {
@@ -83,7 +84,7 @@ pub fn build_client_pipeline_manifest(
     } else {
         "baseline_core"
     };
-    let semantic_stage = if egemma_ran { Some("gemma-onnx") } else { None };
+    let semantic_stage = if egemma_ran { Some("eg2cpu") } else { None };
     let trufflehog_stage = if trufflehog_ran {
         StageReceipt {
             component: ComponentDescriptor {
@@ -113,13 +114,13 @@ pub fn build_client_pipeline_manifest(
             coverage: "not_run",
         }
     };
-    let gemma_stage = if egemma_ran {
+    let eg2cpu_stage = if egemma_ran {
         StageReceipt {
             component: ComponentDescriptor {
-                id: "gemma-onnx",
-                version: "tc-egemma/1".to_owned(),
+                id: "eg2cpu",
+                version: "eg2cpu-int8-g64/1".to_owned(),
                 model_id: Some("nekomimi-llc/egemma-pii-secrets"),
-                model_revision: Some("98eba7d519b1e639d6fb4ebbe83355d6f01a6502"),
+                model_revision: verified_model_revision.map(str::to_owned),
             },
             required: true,
             requested: true,
@@ -130,10 +131,10 @@ pub fn build_client_pipeline_manifest(
     } else {
         StageReceipt {
             component: ComponentDescriptor {
-                id: "gemma-onnx",
-                version: "tc-egemma/1".to_owned(),
+                id: "eg2cpu",
+                version: "eg2cpu-int8-g64/1".to_owned(),
                 model_id: Some("nekomimi-llc/egemma-pii-secrets"),
-                model_revision: Some("98eba7d519b1e639d6fb4ebbe83355d6f01a6502"),
+                model_revision: None,
             },
             required: false,
             requested: false,
@@ -212,7 +213,7 @@ pub fn build_client_pipeline_manifest(
                     id: "newmean",
                     version: "sdk1.4.1".to_owned(),
                     model_id: Some("newmean-ai/pii-medium"),
-                    model_revision: Some("1.1.0/q4e"),
+                    model_revision: Some("1.1.0/q4e".to_owned()),
                 },
                 required: false,
                 requested: false,
@@ -233,7 +234,7 @@ pub fn build_client_pipeline_manifest(
                 reason: "profile_choice",
                 coverage: "not_run",
             },
-            gemma_stage,
+            eg2cpu_stage,
         ],
     })
 }
@@ -267,8 +268,9 @@ mod tests {
     #[test]
     fn manifest_matches_closed_schema_invariants() {
         let sha = "a".repeat(64);
-        let m =
-            build_client_pipeline_manifest(&sha, true, "8.30.1", false).expect("build manifest");
+        let model_rev = format!("sha256:{}", "b".repeat(64));
+        let m = build_client_pipeline_manifest(&sha, true, Some(&model_rev), "8.30.1", false)
+            .expect("build manifest");
         let raw = serde_json::to_vec(&m).expect("serialize");
         assert!(raw.len() <= MAX_MANIFEST_BYTES);
         let v: serde_json::Value = serde_json::from_slice(&raw).expect("parse");
@@ -278,7 +280,14 @@ mod tests {
         assert_eq!(v["pipeline_version"], "tc-multi-approach/2");
         assert_eq!(v["trust"], "untrusted_client_claim");
         assert_eq!(v["profile"]["id"], "baseline_core");
-        assert_eq!(v["profile"]["semantic_stage"], "gemma-onnx");
+        assert_eq!(v["profile"]["semantic_stage"], "eg2cpu");
         assert_eq!(v["stages"].as_array().expect("stages").len(), 8);
+        let eg2 = v["stages"]
+            .as_array()
+            .expect("stages")
+            .iter()
+            .find(|s| s["component"]["id"] == "eg2cpu")
+            .expect("eg2cpu stage");
+        assert_eq!(eg2["component"]["model_revision"], model_rev);
     }
 }

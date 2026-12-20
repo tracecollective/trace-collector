@@ -68,16 +68,20 @@ fn prepare_emits_valid_envelope_v1_tar_zst_and_atif_v2() {
     let atif_path = result.atif_path.expect("atif emitted");
     let atif_content = fs::read_to_string(&atif_path).expect("read atif");
     let atif_lines: Vec<&str> = atif_content.lines().collect();
-    assert_eq!(atif_lines.len(), 2);
+    assert_eq!(atif_lines.len(), 5);
     let manifest: serde_json::Value =
         serde_json::from_str(atif_lines[0]).expect("parse atif manifest");
-    assert_eq!(manifest["schema_version"], "2.0");
-    assert_eq!(manifest["type"], "meta.manifest");
+    assert_eq!(manifest["type"], "meta");
+    assert_eq!(manifest["meta"]["schema_version"], "ATIF-v2.0");
+    assert_eq!(manifest["meta"]["document_type"], "trajectories");
     let traj: serde_json::Value =
         serde_json::from_str(atif_lines[1]).expect("parse atif trajectory");
     assert_eq!(traj["type"], "trajectory");
-    assert!(traj["steps"][1]["modified_fields"].is_object());
-    assert_eq!(traj["steps"][1]["actions"][0]["canonical"], "shell_command");
+    assert!(traj["trajectory"]["step_count"].as_u64().unwrap_or(0) >= 2);
+    let step2: serde_json::Value = serde_json::from_str(atif_lines[3]).expect("parse atif step 2");
+    assert_eq!(step2["type"], "step");
+    assert!(step2["step"]["content"][0]["modified_fields"]["text"]["redactions"].is_array());
+    assert_eq!(step2["step"]["actions"][0]["name"], "exec_command");
 
     // Verify .tc.tar.zst decompresses cleanly with zstd and has BagIt layout.
     let file = File::open(&result.archive_path).expect("open archive");
@@ -158,6 +162,7 @@ fn mandatory_gitleaks_fails_closed_and_leaves_zero_output() {
         held_for_review: false,
         opaque_ciphertext_policy: OpaqueCiphertextPolicy::Omit,
         detector_name: "noop-test-detector",
+        verified_model_revision: None,
         scanned_string_leaves: 1,
     };
 

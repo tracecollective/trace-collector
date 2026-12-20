@@ -360,6 +360,7 @@ fn workspace_auto_gitignore_guards_and_incremental_loop() {
         source_path: &source,
         artifact_bytes: prepared_bytes,
         report_bytes,
+        archive_sha256: None,
         event_count: 1,
         omission_counts: BTreeMap::from([("secret_redacted".to_owned(), 1)]),
         finding_counts: BTreeMap::new(),
@@ -405,6 +406,7 @@ fn workspace_auto_gitignore_guards_and_incremental_loop() {
         project: None,
         artifact_bytes: None,
         report_bytes: None,
+        archive_sha256: None,
         event_count: 1,
         omission_counts: BTreeMap::new(),
         finding_counts: BTreeMap::new(),
@@ -469,6 +471,7 @@ fn review_tui_is_masked_by_default_enforces_amber_warnings_and_refuses_gitleaks_
         source_path: &source,
         artifact_bytes: prepared_jsonl.as_bytes(),
         report_bytes: b"{}\n",
+        archive_sha256: None,
         event_count: 2,
         omission_counts: BTreeMap::from([("pii_redacted".to_owned(), 1)]),
         finding_counts: BTreeMap::new(),
@@ -550,6 +553,7 @@ fn review_tui_is_masked_by_default_enforces_amber_warnings_and_refuses_gitleaks_
         project: None,
         artifact_bytes: None,
         report_bytes: None,
+        archive_sha256: None,
         event_count: 1,
         omission_counts: BTreeMap::new(),
         finding_counts: BTreeMap::new(),
@@ -596,6 +600,7 @@ fn cli_workspace_and_review_subcommands_end_to_end() {
         source_path: &source,
         artifact_bytes: b"{\"role\":\"user\",\"content\":\"cleared trace [REDACTED:PII]\"}\n",
         report_bytes: b"{}\n",
+        archive_sha256: None,
         event_count: 1,
         omission_counts: BTreeMap::new(),
         finding_counts: BTreeMap::new(),
@@ -612,6 +617,7 @@ fn cli_workspace_and_review_subcommands_end_to_end() {
         project: None,
         artifact_bytes: None,
         report_bytes: None,
+        archive_sha256: None,
         event_count: 1,
         omission_counts: BTreeMap::new(),
         finding_counts: BTreeMap::new(),
@@ -746,6 +752,7 @@ fn held_session_preserves_full_metadata_and_review_artifact() {
             project: None,
             artifact_bytes: Some(prepared_bytes),
             report_bytes: Some(report_bytes),
+            archive_sha256: None,
             event_count: 2,
             omission_counts: omissions.clone(),
             finding_counts: BTreeMap::new(),
@@ -1061,15 +1068,19 @@ fn opencode_sqlite_enforces_isolation_discovers_and_prepares_atif_v2() {
         assert_eq!(pkg.gitleaks.finding_count, 0);
         let atif_path = pkg.atif_path.expect("atif path");
         let atif_raw = fs::read_to_string(&atif_path).expect("read atif");
-        let traj: serde_json::Value =
-            serde_json::from_str(atif_raw.lines().nth(1).expect("traj line")).expect("parse traj");
-        let steps = traj["steps"].as_array().expect("steps");
-        assert_eq!(steps[2]["actions"][0]["tool_name"], "execute");
-        assert_eq!(steps[2]["actions"][0]["canonical"], "shell_command");
+        let step3: serde_json::Value =
+            serde_json::from_str(atif_raw.lines().nth(4).expect("step 3 line"))
+                .expect("parse step 3");
+        assert_eq!(step3["type"], "step");
+        assert_eq!(step3["step"]["actions"][0]["name"], "execute");
+        assert_eq!(
+            step3["step"]["actions"][0]["canonical"]["type"],
+            "shell_command"
+        );
         assert!(
-            steps[2]["content"]
+            step3["step"]["content"][0]["text"]
                 .as_str()
-                .expect("step 2 content")
+                .expect("step 3 content")
                 .contains("[REDACTED:SECRET_TOKEN]")
         );
     }
@@ -1090,15 +1101,225 @@ fn opencode_sqlite_enforces_isolation_discovers_and_prepares_atif_v2() {
     assert_eq!(redacted_v1.harness, Harness::OpenCode);
     let atif_v1 = trace_collector::atif::render_atif_v2_jsonl(&redacted_v1, "env-oc-v1")
         .expect("render opencode v1 atif");
-    let traj_v1: serde_json::Value =
-        serde_json::from_str(atif_v1.lines().nth(1).expect("traj line")).expect("parse traj v1");
-    let steps_v1 = traj_v1["steps"].as_array().expect("steps v1");
-    assert_eq!(steps_v1[1]["actions"][0]["tool_name"], "grep");
-    assert_eq!(steps_v1[1]["actions"][0]["canonical"], "code_search");
+    let step2_v1: serde_json::Value =
+        serde_json::from_str(atif_v1.lines().nth(3).expect("step 2 line"))
+            .expect("parse step 2 v1");
+    assert_eq!(step2_v1["type"], "step");
+    assert_eq!(step2_v1["step"]["actions"][0]["name"], "grep");
     assert!(
-        steps_v1[1]["content"]
+        step2_v1["step"]["content"][0]["text"]
             .as_str()
             .expect("v1 content")
             .contains("[REDACTED:EMAIL]")
     );
+}
+
+#[test]
+fn delivery_enforces_archive_bound_holds_rejections_and_review_quickstart() {
+    if !probe_gitleaks().available {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let proj = dir.path().join("proj");
+    let out_held = dir.path().join("out_held");
+    let out_clean = dir.path().join("out_clean");
+    let ws_root = dir.path().join("ws");
+    fs::create_dir_all(&proj).expect("mkdir proj");
+    fs::write(proj.join(".tcignore"), "vault.txt\n").expect("write .tcignore");
+
+    let roots = AllowRoots::try_new(std::slice::from_ref(&proj)).expect("allow roots");
+
+    // 1. Build a held archive (ignored_file omission).
+    let held_src = proj.join("held.jsonl");
+    let held_raw = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "type": "user",
+            "cwd": proj.display().to_string(),
+            "message": {"role": "user", "content": "Inspect vault.txt"}
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "cwd": proj.display().to_string(),
+            "message": {"role": "assistant", "content": "Done"},
+            "tool_result": {"file_path": "vault.txt", "content": "ignored secret"}
+        })
+    );
+    fs::write(&held_src, &held_raw).expect("write held_src");
+    let held_redacted = redact_jsonl(
+        &held_raw,
+        &held_src,
+        &roots,
+        &RulesOnlyDetector,
+        RedactOptions {
+            opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+        },
+    )
+    .expect("redact held");
+    assert!(held_redacted.held_for_review);
+    let held_pkg = package_envelope_v1(
+        &held_redacted,
+        &out_held,
+        PackageOptions {
+            emit_atif: true,
+            ..Default::default()
+        },
+    )
+    .expect("package held");
+
+    // Blocker #3: Quickstart `review ./out_held` works WITHOUT --workspace and shows hold!
+    let reviewed =
+        load_review_target(&out_held.to_string_lossy(), &ws_root).expect("review prepared dir");
+    assert!(!reviewed.events.is_empty());
+    assert!(!reviewed.hold_reasons.is_empty());
+
+    // Record held session bound to exact archive_sha256 in workspace.
+    let ws = Workspace::new(&ws_root);
+    ws.record_held(RecordHeldInput {
+        session_id: "sess-held-1",
+        agent: "claude-code",
+        source_path: &held_src,
+        hold_reasons: vec!["ignored_file_reference_omitted".to_owned()],
+        hold_origin: HoldOrigin::Review,
+        project: Some(&proj),
+        artifact_bytes: Some(b"{\"role\":\"user\",\"content\":\"ok\"}\n"),
+        report_bytes: None,
+        archive_sha256: Some(&held_pkg.archive_sha256),
+        event_count: 2,
+        omission_counts: held_pkg.omissions.clone(),
+        finding_counts: BTreeMap::new(),
+    })
+    .expect("record held");
+
+    // Blocker #1a: Held archive MUST fail closed on `submit --dry-run` (exit 2), both with AND without workspace!
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let hf_cfg = trace_collector::upload_hf::HfUploadConfig::new(
+        "hf://datasets/example/synthetic"
+            .parse()
+            .expect("parse hf target"),
+    );
+    let req_held = trace_collector::submit::SubmitRequest {
+        archive_path: held_pkg.archive_path.clone(),
+        workspace_dir: ws_root.clone(),
+        mode: trace_collector::submit::SubmitMode::DryRun,
+        credential_profile: trace_collector::trufflehog::CredentialProfile::Core,
+        tc: None,
+        hf: Some(trace_collector::submit::HfSubmitTarget {
+            config: hf_cfg.clone(),
+            hf_token: None,
+        }),
+    };
+    let err = rt
+        .block_on(trace_collector::submit::execute_submit(
+            &req_held, None, None,
+        ))
+        .expect_err("held archive must fail closed on dry-run");
+    assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+
+    // Blocker #1b: Wrong archive SHA-256 cannot approve the hold.
+    let wrong_sha = "0".repeat(64);
+    let err = ws
+        .approve_review_hold("sess-held-1", &wrong_sha)
+        .expect_err("mismatched sha must fail closed");
+    assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+
+    // Blocker #1c: Exact archive SHA-256 approval clears the review hold for that exact revision.
+    ws.approve_review_hold("sess-held-1", &held_pkg.archive_sha256)
+        .expect("exact sha approval succeeds");
+    let (code, _) = rt
+        .block_on(trace_collector::submit::execute_submit(
+            &req_held, None, None,
+        ))
+        .expect("approved archive dry-run succeeds");
+    assert_eq!(code, ExitCode::Success);
+
+    // Blocker #1d: Rejected archive is permanently blocked on `submit --dry-run`.
+    let clean_src = proj.join("clean.jsonl");
+    let clean_raw = format!(
+        "{}\n",
+        serde_json::json!({
+            "type": "user",
+            "cwd": proj.display().to_string(),
+            "message": {"role": "user", "content": "Clean trace"}
+        })
+    );
+    fs::write(&clean_src, &clean_raw).expect("write clean");
+    let clean_redacted = redact_jsonl(
+        &clean_raw,
+        &clean_src,
+        &roots,
+        &RulesOnlyDetector,
+        RedactOptions {
+            opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+        },
+    )
+    .expect("redact clean");
+    let clean_pkg = package_envelope_v1(
+        &clean_redacted,
+        &out_clean,
+        PackageOptions {
+            emit_atif: false,
+            ..Default::default()
+        },
+    )
+    .expect("package clean");
+    ws.record_prepared(RecordPreparedInput {
+        session_id: "sess-reject-1",
+        agent: "claude-code",
+        source_path: &clean_src,
+        artifact_bytes: b"{\"role\":\"user\",\"content\":\"Clean trace\"}\n",
+        report_bytes: b"{}",
+        archive_sha256: Some(&clean_pkg.archive_sha256),
+        event_count: 1,
+        omission_counts: BTreeMap::new(),
+        finding_counts: BTreeMap::new(),
+        project: Some(&proj),
+    })
+    .expect("record prepared");
+    ws.reject("sess-reject-1", Some("do not share"))
+        .expect("reject");
+    let req_rejected = trace_collector::submit::SubmitRequest {
+        archive_path: clean_pkg.archive_path.clone(),
+        workspace_dir: ws_root.clone(),
+        mode: trace_collector::submit::SubmitMode::DryRun,
+        credential_profile: trace_collector::trufflehog::CredentialProfile::Core,
+        tc: None,
+        hf: Some(trace_collector::submit::HfSubmitTarget {
+            config: hf_cfg,
+            hf_token: None,
+        }),
+    };
+    let err = rt
+        .block_on(trace_collector::submit::execute_submit(
+            &req_rejected,
+            None,
+            None,
+        ))
+        .expect_err("rejected archive must fail closed on dry-run");
+    assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+
+    // Blocker #1e: Mandatory Gitleaks hold can NEVER be approved/overridden.
+    ws.record_held(RecordHeldInput {
+        session_id: "sess-gl-hold",
+        agent: "claude-code",
+        source_path: &clean_src,
+        hold_reasons: vec!["gitleaks_findings_detected".to_owned()],
+        hold_origin: HoldOrigin::MandatoryGitleaks,
+        project: Some(&proj),
+        artifact_bytes: None,
+        report_bytes: None,
+        archive_sha256: Some(&clean_pkg.archive_sha256),
+        event_count: 1,
+        omission_counts: BTreeMap::new(),
+        finding_counts: BTreeMap::new(),
+    })
+    .expect("record gitleaks hold");
+    let err = ws
+        .approve_review_hold("sess-gl-hold", &clean_pkg.archive_sha256)
+        .expect_err("mandatory gitleaks hold must NEVER be overridable");
+    assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
 }

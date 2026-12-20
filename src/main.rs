@@ -185,6 +185,7 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                                 project: project_root,
                                 artifact_bytes: Some(&prepared_jsonl),
                                 report_bytes: Some(&report_bytes),
+                                archive_sha256: Some(&res.archive_sha256),
                                 event_count: redacted.records.len(),
                                 omission_counts: res.omissions.clone(),
                                 finding_counts: BTreeMap::new(),
@@ -196,6 +197,7 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                                 source_path: &source,
                                 artifact_bytes: &prepared_jsonl,
                                 report_bytes: &report_bytes,
+                                archive_sha256: Some(&res.archive_sha256),
                                 event_count: redacted.records.len(),
                                 omission_counts: res.omissions.clone(),
                                 finding_counts: BTreeMap::new(),
@@ -218,6 +220,7 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                             project: project_root,
                             artifact_bytes: None,
                             report_bytes: None,
+                            archive_sha256: None,
                             event_count: redacted.records.len(),
                             omission_counts: redacted.omissions.clone(),
                             finding_counts: BTreeMap::new(),
@@ -515,6 +518,31 @@ fn run_workspace(action: WorkspaceCommand) -> Result<ExitCode, CollectorError> {
                 println!(
                     "Rejected session {}{suffix}. Staged artifacts removed.",
                     record.session_id
+                );
+            }
+            Ok(ExitCode::Success)
+        }
+        WorkspaceCommand::Approve {
+            session_id,
+            archive_sha256,
+            workspace,
+            json,
+        } => {
+            let ws = Workspace::new(&workspace);
+            let record = ws.approve_review_hold(&session_id, &archive_sha256)?;
+            if json {
+                let payload = json!({
+                    "status": "approved",
+                    "session_id": record.session_id,
+                    "approved_archive_sha256": record.approved_archive_sha256,
+                    "reviewed": record.reviewed,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "Approved review hold for session {} (archive {}).",
+                    record.session_id,
+                    record.approved_archive_sha256.as_deref().unwrap_or("")
                 );
             }
             Ok(ExitCode::Success)

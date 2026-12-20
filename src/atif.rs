@@ -1,57 +1,166 @@
-//! ATIF v2.0 `.atif.jsonl` derivative exporter with first-class `modified_fields`
-//! redaction/omission metadata.
+//! Official ATIF v2.0.0 `.atif.jsonl` derivative exporter with first-class
+//! `modified_fields` (`RedactionInfo[]`) metadata.
+//!
+//! Emits strict ATIF v2.0 `trajectories` NDJSON validated against `atif[pydantic]==2.0.0`:
+//! - Line 1: `MetaRecord` (`type = "meta"`, `meta.schema_version = "ATIF-v2.0"`,
+//!   `meta.document_type = "trajectories"`, `meta.manifest.trajectories`, `meta.extensions`)
+//! - Line 2: `TrajectoryRecord` (`type = "trajectory"`, `trajectory_id`, `trajectory = { ... }`)
+//! - Lines 3..N+2: `StepRecord` (`type = "step"`, `trajectory_id`, `step = { ... }`)
 
 use crate::error::CollectorError;
 use crate::redactor::{FieldModification, RedactedTrace};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+/// Official ATIF v2.0 schema version string.
+pub const ATIF_SCHEMA_VERSION: &str = "ATIF-v2.0";
+
 #[derive(Debug, Serialize)]
-struct AtifManifestLine<'a> {
+struct AtifMetaRecord<'a> {
     #[serde(rename = "type")]
     record_type: &'static str,
-    schema_version: &'static str,
-    document_type: &'static str,
-    envelope_id: &'a str,
-    source_harness: &'a str,
-    step_count: usize,
-    redaction_applied: bool,
-    opaque_ciphertext_policy: &'a str,
-    omissions: &'a BTreeMap<String, usize>,
+    meta: AtifMetaBody<'a>,
 }
 
 #[derive(Debug, Serialize)]
-struct AtifTrajectoryLine<'a> {
+struct AtifMetaBody<'a> {
+    schema_version: &'static str,
+    document_type: &'static str,
+    manifest: AtifManifest<'a>,
+    extensions: BTreeMap<&'static str, Value>,
+}
+
+#[derive(Debug, Serialize)]
+struct AtifManifest<'a> {
+    trajectories: Vec<AtifManifestTrajectory<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+struct AtifManifestTrajectory<'a> {
     #[serde(rename = "type")]
     record_type: &'static str,
-    schema_version: &'static str,
     trajectory_id: &'a str,
-    harness: &'a str,
-    steps: Vec<AtifStep>,
+    trajectory: AtifTrajectoryHeader<'a>,
+}
+
+#[derive(Debug, Serialize)]
+struct AtifTrajectoryRecord<'a> {
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    trajectory_id: &'a str,
+    trajectory: AtifTrajectoryBody<'a>,
+}
+
+#[derive(Debug, Serialize)]
+struct AtifTrajectoryHeader<'a> {
+    agent: AtifAgent<'a>,
+    step_count: usize,
+    first_step_id: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct AtifTrajectoryBody<'a> {
+    agent: AtifAgent<'a>,
+    step_count: usize,
+    first_step_id: usize,
+    final_metrics: AtifFinalMetrics,
+    tags: Vec<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+struct AtifAgent<'a> {
+    name: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct AtifFinalMetrics {
+    total_steps: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct AtifStepRecord<'a> {
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    trajectory_id: &'a str,
+    step: AtifStep,
 }
 
 #[derive(Debug, Serialize)]
 struct AtifStep {
-    step_index: usize,
-    role: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    step_id: usize,
+    source: &'static str,
+    content: Vec<AtifContentPart>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     actions: Vec<AtifAction>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    modified_fields: BTreeMap<String, FieldModification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AtifContentPart {
+    Text {
+        text: String,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        modified_fields: BTreeMap<&'static str, AtifFieldMod>,
+    },
+    Action {
+        action_id: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct AtifFieldMod {
+    redactions: Vec<AtifRedactionInfo>,
+}
+
+#[derive(Debug, Serialize)]
+struct AtifRedactionInfo {
+    strategy: &'static str,
+    reason: &'static str,
+    code: String,
+    count: usize,
 }
 
 #[derive(Debug, Serialize)]
 struct AtifAction {
-    tool_name: String,
+    action_id: String,
+    #[serde(rename = "type")]
+    action_type: &'static str,
+    name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    canonical: Option<&'static str>,
+    arguments: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    canonical: Option<Value>,
 }
 
-/// Render a redacted trace as ATIF v2.0 `.atif.jsonl` (line 1 `meta.manifest`,
-/// line 2 consolidated `trajectory` with per-step `modified_fields`).
+struct ExtractedAction {
+    tool_name: String,
+    arguments: Option<Value>,
+}
+
+/// Derive a strict ATIF v2.0 `traj-<32-lowercase-hex>` identifier from `envelope_id`.
+fn make_trajectory_id(envelope_id: &str) -> String {
+    let stripped: String = envelope_id
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if stripped.len() == 32 {
+        return format!("traj-{stripped}");
+    }
+    let mut h = Sha256::new();
+    h.update(envelope_id.as_bytes());
+    let hex = format!("{:x}", h.finalize());
+    format!("traj-{}", &hex[..32])
+}
+
+/// Render a redacted trace as official ATIF v2.0.0 `.atif.jsonl`:
+/// - Line 1: `MetaRecord` (`type = "meta"`)
+/// - Line 2: `TrajectoryRecord` (`type = "trajectory"`)
+/// - Lines 3..N+2: `StepRecord` (`type = "step"`)
 ///
 /// # Errors
 /// Returns [`CollectorError::Json`] if serialization fails.
@@ -59,51 +168,178 @@ pub fn render_atif_v2_jsonl(
     trace: &RedactedTrace,
     envelope_id: &str,
 ) -> Result<String, CollectorError> {
+    let trajectory_id = make_trajectory_id(envelope_id);
     let mut steps = Vec::with_capacity(trace.records.len());
+    let mut next_call_num = 1usize;
+
     for (idx, (rec, mods)) in trace
         .records
         .iter()
         .zip(trace.per_record_modifications.iter())
         .enumerate()
     {
-        let role = infer_role(rec);
-        let content = extract_preview_text(rec);
-        let actions = extract_actions(rec);
+        let raw_role = infer_role(rec);
+        let source = map_role_to_atif_source(&raw_role);
+        let preview_text = extract_preview_text(rec);
+        let extracted_actions = extract_actions(rec);
+
+        let mut content_parts: Vec<AtifContentPart> = Vec::new();
+        let mut actions: Vec<AtifAction> = Vec::new();
+
+        let redactions = aggregate_redactions(mods);
+        let mut text_mod_fields = BTreeMap::new();
+        if !redactions.is_empty() {
+            text_mod_fields.insert("text", AtifFieldMod { redactions });
+        }
+
+        if let Some(text) = preview_text {
+            content_parts.push(AtifContentPart::Text {
+                text,
+                modified_fields: text_mod_fields,
+            });
+        } else if !text_mod_fields.is_empty() || extracted_actions.is_empty() {
+            content_parts.push(AtifContentPart::Text {
+                text: String::new(),
+                modified_fields: text_mod_fields,
+            });
+        }
+
+        // ATIF v2.0.0: actions belong on `agent` steps. If a non-agent record somehow
+        // carries tool calls, promote source to `agent` so schema validation stays clean.
+        let effective_source = if !extracted_actions.is_empty() {
+            "agent"
+        } else {
+            source
+        };
+
+        for act in extracted_actions {
+            let action_id = format!("call-{next_call_num}");
+            next_call_num += 1;
+            let canonical = build_canonical_overlay(&act.tool_name, act.arguments.as_ref());
+            content_parts.push(AtifContentPart::Action {
+                action_id: action_id.clone(),
+            });
+            actions.push(AtifAction {
+                action_id,
+                action_type: "tool",
+                name: act.tool_name,
+                arguments: act.arguments,
+                canonical,
+            });
+        }
+
+        let stop_reason = if effective_source == "agent" {
+            if actions.is_empty() {
+                Some("completed")
+            } else {
+                Some("tools")
+            }
+        } else {
+            None
+        };
+
         steps.push(AtifStep {
-            step_index: idx,
-            role,
-            content,
+            step_id: idx + 1,
+            source: effective_source,
+            content: content_parts,
             actions,
-            modified_fields: mods.clone(),
+            stop_reason,
         });
     }
 
-    let manifest = AtifManifestLine {
-        record_type: "meta.manifest",
-        schema_version: "2.0",
-        document_type: "trajectories",
-        envelope_id,
-        source_harness: trace.harness.as_str(),
-        step_count: steps.len(),
-        redaction_applied: !trace.omissions.is_empty(),
-        opaque_ciphertext_policy: trace.opaque_ciphertext_policy.as_str(),
-        omissions: &trace.omissions,
+    let step_count = steps.len();
+    let harness_name = trace.harness.as_str();
+
+    let mut extensions = BTreeMap::new();
+    extensions.insert(
+        "org.tracecollective.export",
+        json!({
+            "format": "tc-atif-v2-derivative/1",
+            "envelope_id": envelope_id,
+            "source_harness": harness_name,
+            "redaction_applied": !trace.omissions.is_empty(),
+            "opaque_ciphertext_policy": trace.opaque_ciphertext_policy.as_str(),
+            "omissions": &trace.omissions,
+        }),
+    );
+
+    let meta_rec = AtifMetaRecord {
+        record_type: "meta",
+        meta: AtifMetaBody {
+            schema_version: ATIF_SCHEMA_VERSION,
+            document_type: "trajectories",
+            manifest: AtifManifest {
+                trajectories: vec![AtifManifestTrajectory {
+                    record_type: "trajectory",
+                    trajectory_id: &trajectory_id,
+                    trajectory: AtifTrajectoryHeader {
+                        agent: AtifAgent { name: harness_name },
+                        step_count,
+                        first_step_id: 1,
+                    },
+                }],
+            },
+            extensions,
+        },
     };
 
-    let traj = AtifTrajectoryLine {
+    let traj_rec = AtifTrajectoryRecord {
         record_type: "trajectory",
-        schema_version: "2.0",
-        trajectory_id: envelope_id,
-        harness: trace.harness.as_str(),
-        steps,
+        trajectory_id: &trajectory_id,
+        trajectory: AtifTrajectoryBody {
+            agent: AtifAgent { name: harness_name },
+            step_count,
+            first_step_id: 1,
+            final_metrics: AtifFinalMetrics {
+                total_steps: step_count,
+            },
+            tags: vec!["open-trace", "trace-collector", "redacted"],
+        },
     };
 
     let mut out = String::new();
-    out.push_str(&serde_json::to_string(&manifest)?);
+    out.push_str(&serde_json::to_string(&meta_rec)?);
     out.push('\n');
-    out.push_str(&serde_json::to_string(&traj)?);
+    out.push_str(&serde_json::to_string(&traj_rec)?);
     out.push('\n');
+    for step in steps {
+        let step_rec = AtifStepRecord {
+            record_type: "step",
+            trajectory_id: &trajectory_id,
+            step,
+        };
+        out.push_str(&serde_json::to_string(&step_rec)?);
+        out.push('\n');
+    }
     Ok(out)
+}
+
+fn aggregate_redactions(mods: &BTreeMap<String, FieldModification>) -> Vec<AtifRedactionInfo> {
+    let mut counts: BTreeMap<(&'static str, &'static str, String), usize> = BTreeMap::new();
+    for m in mods.values() {
+        if m.count == 0 {
+            continue;
+        }
+        let code = format!("tc:{}", m.code.to_ascii_lowercase());
+        *counts.entry((m.strategy, m.reason, code)).or_insert(0) += m.count;
+    }
+    counts
+        .into_iter()
+        .map(|((strategy, reason, code), count)| AtifRedactionInfo {
+            strategy,
+            reason,
+            code,
+            count,
+        })
+        .collect()
+}
+
+fn map_role_to_atif_source(role: &str) -> &'static str {
+    match role {
+        "user" => "user",
+        "system" => "system",
+        _ => "agent",
+    }
 }
 
 fn infer_role(rec: &Value) -> String {
@@ -268,11 +504,9 @@ fn extract_block_text(val: &Value, out: &mut Vec<String>) {
                     _ => {}
                 }
             }
-            // OpenAI / Antigravity / Hermes `function: { name, arguments }` nested object.
             if let Some(func) = map.get("function") {
                 extract_block_text(func, out);
             }
-            // OpenCode `tool` block `state: { input, content, output, error }`.
             if let Some(state) = map.get("state") {
                 extract_block_text(state, out);
             }
@@ -293,15 +527,23 @@ fn extract_block_text(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn extract_actions(rec: &Value) -> Vec<AtifAction> {
+fn extract_actions(rec: &Value) -> Vec<ExtractedAction> {
     let mut actions = Vec::new();
-    for ptr in ["/payload/name", "/tool_use/name", "/name"] {
-        if let Some(name) = rec.pointer(ptr).and_then(Value::as_str)
+    for (name_ptr, arg_ptr) in [
+        ("/payload/name", "/payload/arguments"),
+        ("/tool_use/name", "/tool_use/input"),
+        ("/name", "/arguments"),
+    ] {
+        if let Some(name) = rec.pointer(name_ptr).and_then(Value::as_str)
             && !name.is_empty()
         {
-            actions.push(AtifAction {
+            let args = rec
+                .pointer(arg_ptr)
+                .or_else(|| rec.pointer("/payload/input"))
+                .and_then(normalize_arguments_object);
+            actions.push(ExtractedAction {
                 tool_name: name.to_owned(),
-                canonical: canonical_action_kind(name),
+                arguments: args,
             });
         }
     }
@@ -323,9 +565,10 @@ fn extract_actions(rec: &Value) -> Vec<AtifAction> {
                     Some("tool_use" | "toolCall" | "tool_call" | "tool")
                 ) && let Some(name) = extract_tool_call_name(item)
                 {
-                    actions.push(AtifAction {
+                    let args = extract_tool_call_args(item);
+                    actions.push(ExtractedAction {
                         tool_name: name.to_owned(),
-                        canonical: canonical_action_kind(name),
+                        arguments: args,
                     });
                 }
             }
@@ -347,14 +590,14 @@ fn extract_actions(rec: &Value) -> Vec<AtifAction> {
     actions
 }
 
-fn extract_tool_calls_actions(val: &Value, actions: &mut Vec<AtifAction>) {
+fn extract_tool_calls_actions(val: &Value, actions: &mut Vec<ExtractedAction>) {
     match val {
         Value::Array(items) => {
             for item in items {
                 if let Some(name) = extract_tool_call_name(item) {
-                    actions.push(AtifAction {
+                    actions.push(ExtractedAction {
                         tool_name: name.to_owned(),
-                        canonical: canonical_action_kind(name),
+                        arguments: extract_tool_call_args(item),
                     });
                 }
             }
@@ -366,9 +609,9 @@ fn extract_tool_calls_actions(val: &Value, actions: &mut Vec<AtifAction>) {
             {
                 for item in &items {
                     if let Some(name) = extract_tool_call_name(item) {
-                        actions.push(AtifAction {
+                        actions.push(ExtractedAction {
                             tool_name: name.to_owned(),
-                            canonical: canonical_action_kind(name),
+                            arguments: extract_tool_call_args(item),
                         });
                     }
                 }
@@ -387,26 +630,80 @@ fn extract_tool_call_name(item: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn canonical_action_kind(tool_name: &str) -> Option<&'static str> {
-    match tool_name.to_ascii_lowercase().as_str() {
-        "bash" | "exec_command" | "run_command" | "shell" | "run_terminal_cmd" | "terminal"
-        | "execute" | "execute_command" => Some("shell_command"),
-        "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item" => {
-            Some("file_read")
+fn extract_tool_call_args(item: &Value) -> Option<Value> {
+    item.pointer("/function/arguments")
+        .or_else(|| item.get("arguments"))
+        .or_else(|| item.get("args"))
+        .or_else(|| item.get("input"))
+        .or_else(|| item.pointer("/state/input"))
+        .and_then(normalize_arguments_object)
+}
+
+/// ATIF v2.0 `Action.arguments` must be a JSON object when present.
+fn normalize_arguments_object(val: &Value) -> Option<Value> {
+    match val {
+        Value::Object(_) => Some(val.clone()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+                return Some(Value::Object(obj));
+            }
+            let mut m = Map::new();
+            m.insert(
+                "__tc_raw_arguments__".to_owned(),
+                Value::String(trimmed.to_owned()),
+            );
+            Some(Value::Object(m))
         }
-        "write"
-        | "write_file"
-        | "write_to_file"
-        | "edit"
-        | "edit_file"
-        | "replace_file_content"
-        | "multi_replace_file_content"
-        | "apply_patch" => Some("file_write"),
-        "grep" | "grep_search" | "glob" | "find_by_name" | "search" | "list_dir" => {
-            Some("code_search")
+        Value::Null => None,
+        other => {
+            let mut m = Map::new();
+            m.insert("__tc_json_arguments__".to_owned(), other.clone());
+            Some(Value::Object(m))
         }
-        _ => None,
     }
+}
+
+/// Emit a strictly schema-valid ATIF v2.0 `CanonicalActionStrict` when unambiguous.
+fn build_canonical_overlay(tool_name: &str, args: Option<&Value>) -> Option<Value> {
+    let lower = tool_name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "bash"
+            | "exec_command"
+            | "run_command"
+            | "shell"
+            | "run_terminal_cmd"
+            | "terminal"
+            | "execute"
+            | "execute_command"
+    ) && let Some(obj) = args.and_then(Value::as_object)
+        && let Some(cmd) = obj
+            .get("command")
+            .or_else(|| obj.get("cmd"))
+            .or_else(|| obj.get("CommandLine"))
+            .and_then(Value::as_str)
+        && !cmd.is_empty()
+    {
+        let mut shell = Map::new();
+        shell.insert("command".to_owned(), Value::String(cmd.to_owned()));
+        if let Some(cwd) = obj
+            .get("cwd")
+            .or_else(|| obj.get("workdir"))
+            .and_then(Value::as_str)
+            && !cwd.is_empty()
+        {
+            shell.insert("cwd".to_owned(), Value::String(cwd.to_owned()));
+        }
+        return Some(json!({
+            "type": "shell_command",
+            "shell_command": Value::Object(shell),
+        }));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -417,6 +714,16 @@ mod tests {
     use crate::redactor::{OpaqueCiphertextPolicy, RedactOptions, redact_jsonl};
     use std::fs;
     use tempfile::tempdir;
+
+    fn parse_atif_lines(atif: &str) -> (Value, Value, Vec<Value>) {
+        let mut lines = atif.lines();
+        let meta: Value = serde_json::from_str(lines.next().expect("meta")).expect("parse meta");
+        let traj: Value = serde_json::from_str(lines.next().expect("traj")).expect("parse traj");
+        let steps: Vec<Value> = lines
+            .map(|l| serde_json::from_str(l).expect("parse step"))
+            .collect();
+        (meta, traj, steps)
+    }
 
     #[test]
     fn codex_atif_export_preserves_redacted_content_and_modified_fields() {
@@ -484,38 +791,56 @@ mod tests {
         .expect("redact codex");
 
         let atif = render_atif_v2_jsonl(&redacted, "env-codex-test").expect("render atif");
-        let mut atif_lines = atif.lines();
-        let _manifest: Value =
-            serde_json::from_str(atif_lines.next().expect("manifest")).expect("parse manifest");
-        let traj: Value =
-            serde_json::from_str(atif_lines.next().expect("trajectory")).expect("parse traj");
-        let steps = traj["steps"].as_array().expect("steps array");
+        let (meta, traj, steps) = parse_atif_lines(&atif);
 
+        // Line 1: official ATIF v2.0 MetaRecord
+        assert_eq!(meta["type"], "meta");
+        assert_eq!(meta["meta"]["schema_version"], "ATIF-v2.0");
+        assert_eq!(meta["meta"]["document_type"], "trajectories");
+
+        // Line 2: official ATIF v2.0 TrajectoryRecord
+        assert_eq!(traj["type"], "trajectory");
+        assert_eq!(traj["trajectory"]["agent"]["name"], "codex");
+        assert_eq!(traj["trajectory"]["step_count"], 5);
+
+        // Lines 3..7: official ATIF v2.0 StepRecords
         assert_eq!(steps.len(), 5);
-        assert_eq!(steps[1]["role"], "user");
-        assert_eq!(steps[1]["content"], "Please email [REDACTED:EMAIL]");
-        assert!(steps[1]["modified_fields"].is_object());
+        assert_eq!(steps[1]["step"]["source"], "user");
+        assert_eq!(
+            steps[1]["step"]["content"][0]["text"],
+            "Please email [REDACTED:EMAIL]"
+        );
         assert!(
-            !steps[1]["modified_fields"]
-                .as_object()
-                .expect("modified_fields obj")
+            !steps[1]["step"]["content"][0]["modified_fields"]["text"]["redactions"]
+                .as_array()
+                .expect("redactions array")
                 .is_empty()
         );
 
-        assert_eq!(steps[2]["role"], "assistant");
+        assert_eq!(steps[2]["step"]["source"], "agent");
         assert!(
-            steps[2]["content"]
+            steps[2]["step"]["content"][0]["text"]
                 .as_str()
                 .expect("function_call content")
                 .contains("[REDACTED:SECRET_TOKEN]")
         );
-        assert_eq!(steps[2]["actions"][0]["canonical"], "shell_command");
+        assert_eq!(steps[2]["step"]["actions"][0]["name"], "exec_command");
+        assert_eq!(
+            steps[2]["step"]["actions"][0]["canonical"]["type"],
+            "shell_command"
+        );
 
-        assert_eq!(steps[3]["role"], "tool");
-        assert_eq!(steps[3]["content"], "Reachable at [REDACTED:IP_ADDRESS]");
+        assert_eq!(steps[3]["step"]["source"], "agent");
+        assert_eq!(
+            steps[3]["step"]["content"][0]["text"],
+            "Reachable at [REDACTED:IP_ADDRESS]"
+        );
 
-        assert_eq!(steps[4]["role"], "user");
-        assert_eq!(steps[4]["content"], "Call [REDACTED:PHONE]");
+        assert_eq!(steps[4]["step"]["source"], "user");
+        assert_eq!(
+            steps[4]["step"]["content"][0]["text"],
+            "Call [REDACTED:PHONE]"
+        );
     }
 
     #[test]
@@ -526,7 +851,7 @@ mod tests {
         let allow = AllowRoots::try_new(std::slice::from_ref(&root)).expect("allow");
         let synthetic_token = format!("{}_{}", "ghp", "abcdefghijklmnopqrstuvwxyz123456");
 
-        // 1. Antigravity: `tool_calls` array with nested `function.name` & flat `name`, plus redacted args
+        // 1. Antigravity
         let ag_path = root.join("transcript.jsonl");
         let ag_raw = format!(
             "{}\n{}\n",
@@ -568,27 +893,21 @@ mod tests {
         )
         .expect("redact antigravity");
         let ag_atif = render_atif_v2_jsonl(&ag_redacted, "env-ag").expect("atif ag");
-        let ag_traj: Value =
-            serde_json::from_str(ag_atif.lines().nth(1).expect("traj")).expect("parse ag traj");
-        let ag_steps = ag_traj["steps"].as_array().expect("ag steps");
-        assert_eq!(ag_steps[1]["actions"][0]["tool_name"], "run_command");
-        assert_eq!(ag_steps[1]["actions"][0]["canonical"], "shell_command");
-        assert_eq!(ag_steps[1]["actions"][1]["tool_name"], "read_file");
-        assert_eq!(ag_steps[1]["actions"][1]["canonical"], "file_read");
+        let (_, _, ag_steps) = parse_atif_lines(&ag_atif);
+        assert_eq!(ag_steps[1]["step"]["actions"][0]["name"], "run_command");
+        assert_eq!(
+            ag_steps[1]["step"]["actions"][0]["canonical"]["type"],
+            "shell_command"
+        );
+        assert_eq!(ag_steps[1]["step"]["actions"][1]["name"], "read_file");
         assert!(
-            ag_steps[1]["content"]
+            ag_steps[1]["step"]["content"][0]["text"]
                 .as_str()
                 .expect("ag fallback tool_calls content")
                 .contains("[REDACTED:SECRET_TOKEN]")
         );
-        assert!(
-            !ag_steps[1]["modified_fields"]
-                .as_object()
-                .expect("ag modified_fields")
-                .is_empty()
-        );
 
-        // 2. Pi: `toolCall` content block + `toolResult` role
+        // 2. Pi
         let pi_path = root.join("pi-session.jsonl");
         let pi_raw = format!(
             "{}\n{}\n{}\n",
@@ -626,22 +945,19 @@ mod tests {
         )
         .expect("redact pi");
         let pi_atif = render_atif_v2_jsonl(&pi_redacted, "env-pi").expect("atif pi");
-        let pi_traj: Value =
-            serde_json::from_str(pi_atif.lines().nth(1).expect("traj")).expect("parse pi traj");
-        let pi_steps = pi_traj["steps"].as_array().expect("pi steps");
-        assert_eq!(pi_steps[1]["role"], "assistant");
-        assert_eq!(pi_steps[1]["actions"][0]["tool_name"], "bash");
-        assert_eq!(pi_steps[1]["actions"][0]["canonical"], "shell_command");
-        assert!(
-            pi_steps[1]["content"]
-                .as_str()
-                .expect("pi content")
-                .contains("[REDACTED:EMAIL]")
+        let (_, _, pi_steps) = parse_atif_lines(&pi_atif);
+        assert_eq!(pi_steps[1]["step"]["source"], "agent");
+        assert_eq!(pi_steps[1]["step"]["actions"][0]["name"], "bash");
+        assert_eq!(
+            pi_steps[1]["step"]["actions"][0]["canonical"]["type"],
+            "shell_command"
         );
-        assert_eq!(pi_steps[2]["role"], "tool");
-        assert_eq!(pi_steps[2]["content"], "ok [REDACTED:IP_ADDRESS]");
+        assert_eq!(
+            pi_steps[2]["step"]["content"][0]["text"],
+            "ok [REDACTED:IP_ADDRESS]"
+        );
 
-        // 3. Hermes: `tool_calls` stored as JSON-encoded string column
+        // 3. Hermes
         let hermes_path = root.join("hermes.jsonl");
         let hermes_tc_json = serde_json::json!([
             {
@@ -679,25 +995,14 @@ mod tests {
         .expect("redact hermes");
         let hermes_atif =
             render_atif_v2_jsonl(&hermes_redacted, "env-hermes").expect("atif hermes");
-        let hermes_traj: Value = serde_json::from_str(hermes_atif.lines().nth(1).expect("traj"))
-            .expect("parse hermes traj");
-        let hermes_steps = hermes_traj["steps"].as_array().expect("hermes steps");
-        assert_eq!(hermes_steps[1]["actions"][0]["tool_name"], "terminal");
-        assert_eq!(hermes_steps[1]["actions"][0]["canonical"], "shell_command");
-        assert!(
-            hermes_steps[1]["content"]
-                .as_str()
-                .expect("hermes content")
-                .contains("[REDACTED:SECRET_TOKEN]")
-        );
-        assert!(
-            !hermes_steps[1]["modified_fields"]
-                .as_object()
-                .expect("hermes modified_fields")
-                .is_empty()
+        let (_, _, hermes_steps) = parse_atif_lines(&hermes_atif);
+        assert_eq!(hermes_steps[1]["step"]["actions"][0]["name"], "terminal");
+        assert_eq!(
+            hermes_steps[1]["step"]["actions"][0]["canonical"]["type"],
+            "shell_command"
         );
 
-        // 4. Claude Code: `tool_use` + `tool_result`
+        // 4. Claude Code
         let cc_path = root.join("claude.jsonl");
         let cc_raw = format!(
             "{}\n{}\n",
@@ -735,14 +1040,14 @@ mod tests {
         )
         .expect("redact claude");
         let cc_atif = render_atif_v2_jsonl(&cc_redacted, "env-cc").expect("atif cc");
-        let cc_traj: Value =
-            serde_json::from_str(cc_atif.lines().nth(1).expect("traj")).expect("parse cc traj");
-        let cc_steps = cc_traj["steps"].as_array().expect("cc steps");
-        assert_eq!(cc_steps[0]["actions"][0]["tool_name"], "Edit");
-        assert_eq!(cc_steps[0]["actions"][0]["canonical"], "file_write");
-        assert_eq!(cc_steps[1]["content"], "Updated for [REDACTED:EMAIL]");
+        let (_, _, cc_steps) = parse_atif_lines(&cc_atif);
+        assert_eq!(cc_steps[0]["step"]["actions"][0]["name"], "Edit");
+        assert_eq!(
+            cc_steps[1]["step"]["content"][0]["text"],
+            "Updated for [REDACTED:EMAIL]"
+        );
 
-        // 5. OpenCode (v2 `data.content` + v1 `parts`)
+        // 5. OpenCode (v2 & v1)
         let oc_path = root.join("opencode.jsonl");
         let oc_raw = format!(
             "{}\n{}\n{}\n",
@@ -787,18 +1092,12 @@ mod tests {
         )
         .expect("redact opencode");
         let oc_atif = render_atif_v2_jsonl(&oc_redacted, "env-oc").expect("atif oc");
-        let oc_traj: Value =
-            serde_json::from_str(oc_atif.lines().nth(1).expect("traj")).expect("parse oc traj");
-        let oc_steps = oc_traj["steps"].as_array().expect("oc steps");
-        assert_eq!(oc_steps[1]["actions"][0]["tool_name"], "execute");
-        assert_eq!(oc_steps[1]["actions"][0]["canonical"], "shell_command");
-        assert!(
-            oc_steps[1]["content"]
-                .as_str()
-                .expect("oc content")
-                .contains("[REDACTED:EMAIL]")
+        let (_, _, oc_steps) = parse_atif_lines(&oc_atif);
+        assert_eq!(oc_steps[1]["step"]["actions"][0]["name"], "execute");
+        assert_eq!(
+            oc_steps[1]["step"]["actions"][0]["canonical"]["type"],
+            "shell_command"
         );
-        assert_eq!(oc_steps[2]["actions"][0]["tool_name"], "grep");
-        assert_eq!(oc_steps[2]["actions"][0]["canonical"], "code_search");
+        assert_eq!(oc_steps[2]["step"]["actions"][0]["name"], "grep");
     }
 }

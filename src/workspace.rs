@@ -86,6 +86,10 @@ pub struct SessionRecord {
     pub prepared_path: Option<String>,
     pub report_path: Option<String>,
     pub artifact_sha256: Option<String>,
+    #[serde(default)]
+    pub archive_sha256: Option<String>,
+    #[serde(default)]
+    pub approved_archive_sha256: Option<String>,
     pub prepared_bytes: u64,
     pub event_count: usize,
     pub hold_reasons: Vec<String>,
@@ -126,6 +130,7 @@ pub struct RecordPreparedInput<'a> {
     pub source_path: &'a Path,
     pub artifact_bytes: &'a [u8],
     pub report_bytes: &'a [u8],
+    pub archive_sha256: Option<&'a str>,
     pub event_count: usize,
     pub omission_counts: BTreeMap<String, usize>,
     pub finding_counts: BTreeMap<String, usize>,
@@ -143,6 +148,7 @@ pub struct RecordHeldInput<'a> {
     pub project: Option<&'a Path>,
     pub artifact_bytes: Option<&'a [u8]>,
     pub report_bytes: Option<&'a [u8]>,
+    pub archive_sha256: Option<&'a str>,
     pub event_count: usize,
     pub omission_counts: BTreeMap<String, usize>,
     pub finding_counts: BTreeMap<String, usize>,
@@ -529,6 +535,8 @@ impl Workspace {
             prepared_path: Some(prepared_rel),
             report_path: Some(report_rel),
             artifact_sha256: Some(sha256_hex(input.artifact_bytes)),
+            archive_sha256: input.archive_sha256.map(str::to_owned),
+            approved_archive_sha256: None,
             prepared_bytes: input.artifact_bytes.len() as u64,
             event_count: input.event_count,
             hold_reasons: Vec::new(),
@@ -616,6 +624,12 @@ impl Workspace {
             prepared_path,
             report_path,
             artifact_sha256,
+            archive_sha256: if gitleaks_held {
+                None
+            } else {
+                input.archive_sha256.map(str::to_owned)
+            },
+            approved_archive_sha256: None,
             prepared_bytes,
             event_count: input.event_count,
             hold_reasons: input.hold_reasons,
@@ -657,12 +671,187 @@ impl Workspace {
         record.reject_reason = reason.map(str::to_owned);
         record.prepared_path = None;
         record.report_path = None;
-        record.artifact_sha256 = None;
+        // Preserve `artifact_sha256` and `archive_sha256` so any future `submit`
+        // (live or `--dry-run`) targeting this exact rejected archive fails closed!
+        record.approved_archive_sha256 = None;
         record.prepared_bytes = 0;
         record.updated_at = now_iso8601_utc();
         let updated = record.clone();
         self.save(&state)?;
         Ok(updated)
+    }
+
+    /// Explicitly approve a human-reviewed, non-Gitleaks hold bound to the exact
+    /// compressed archive SHA-256 revision.
+    ///
+    /// **Hard refusals:**
+    /// - Mandatory Gitleaks/scanner holds can NEVER be approved or overridden.
+    /// - Rejected sessions can NEVER be approved.
+    /// - Approval MUST match the exact recorded `archive_sha256` (64-char hex).
+    ///
+    /// # Errors
+    /// - [`CollectorError::SafetyBlock`] if the session is rejected, Gitleaks-held,
+    ///   or the requested `archive_sha256` does not match the staged archive revision.
+    /// - [`CollectorError::InvalidInput`] if `session_id` or `archive_sha256` is invalid.
+    pub fn approve_review_hold(
+        &self,
+        session_id: &str,
+        archive_sha256: &str,
+    ) -> Result<SessionRecord, CollectorError> {
+        let sid = sanitize_session_id(session_id)?;
+        let sha = archive_sha256.trim().to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(CollectorError::InvalidInput {
+                message: "archive SHA-256 must be 64 lowercase hex characters".to_owned(),
+                hint: "pass the exact `archive_sha256` from `prepare --json` or `review --json`"
+                    .to_owned(),
+            });
+        }
+
+        let mut state = self.load()?;
+        let Some(record) = state.sessions.get_mut(&sid) else {
+            return Err(CollectorError::InvalidInput {
+                message: format!("session not found in workspace: {sid}"),
+                hint: format!(
+                    "run `trace-collector workspace list --workspace {} --json` to inspect tracked sessions",
+                    self.root.display()
+                ),
+            });
+        };
+
+        if record.gitleaks_held {
+            return Err(CollectorError::SafetyBlock {
+                code: "gitleaks_non_bypassable",
+                message: format!(
+                    "session `{sid}` has an active mandatory Gitleaks hold and cannot be approved or overridden"
+                ),
+                hint: "redact the underlying secret and re-prepare, or reject this session"
+                    .to_owned(),
+            });
+        }
+
+        if record.status == SessionStatus::Rejected {
+            return Err(CollectorError::SafetyBlock {
+                code: "archive_rejected_in_workspace",
+                message: format!("session `{sid}` is permanently rejected and cannot be approved"),
+                hint: "rejected sessions cannot be cleared for delivery".to_owned(),
+            });
+        }
+
+        if record.archive_sha256.as_deref() != Some(sha.as_str()) {
+            return Err(CollectorError::SafetyBlock {
+                code: "archive_sha256_mismatch",
+                message: format!(
+                    "approval SHA-256 `{sha}` does not match session `{sid}` recorded archive SHA-256 ({})",
+                    record.archive_sha256.as_deref().unwrap_or("<none>")
+                ),
+                hint: "bind approval to the exact prepared `.tc.tar.zst` archive SHA-256"
+                    .to_owned(),
+            });
+        }
+
+        record.approved_archive_sha256 = Some(sha);
+        record.reviewed = true;
+        record.status = SessionStatus::Ready;
+        record.hold_reasons.clear();
+        record.updated_at = now_iso8601_utc();
+        let updated = record.clone();
+        self.save(&state)?;
+        Ok(updated)
+    }
+
+    /// Enforce workspace hold & rejection bindings for an exact `.tc.tar.zst` archive
+    /// revision at delivery time (both live `submit` and `--dry-run`).
+    ///
+    /// # Errors
+    /// Returns [`CollectorError::SafetyBlock`] if:
+    /// - The archive matches a permanently `rejected` workspace session.
+    /// - The archive matches a mandatory Gitleaks hold (non-overridable).
+    /// - The archive matches an unapproved `held` workspace session.
+    /// - The archive carries `ignored_file` omissions (`has_ignored_file_omission == true`)
+    ///   without an explicit human approval bound to this exact `archive_sha256`.
+    pub fn check_delivery_allowed(
+        &self,
+        archive_sha256: &str,
+        primary_member_sha256: Option<&str>,
+        has_ignored_file_omission: bool,
+    ) -> Result<(), CollectorError> {
+        let state = self.load()?;
+        let mut explicitly_approved_for_exact_archive = false;
+
+        for rec in state.sessions.values() {
+            let matches_archive = rec.archive_sha256.as_deref() == Some(archive_sha256);
+            let matches_primary =
+                primary_member_sha256.is_some_and(|p| rec.artifact_sha256.as_deref() == Some(p));
+            if !matches_archive && !matches_primary {
+                continue;
+            }
+
+            if rec.status == SessionStatus::Rejected {
+                return Err(CollectorError::SafetyBlock {
+                    code: "archive_rejected_in_workspace",
+                    message: format!(
+                        "delivery blocked: archive `{archive_sha256}` matches rejected workspace session `{}`",
+                        rec.session_id
+                    ),
+                    hint: "rejected sessions are permanently blocked from submission and dry-run delivery".to_owned(),
+                });
+            }
+
+            if rec.gitleaks_held {
+                return Err(CollectorError::SafetyBlock {
+                    code: "mandatory_gitleaks_hold_active",
+                    message: format!(
+                        "delivery blocked: archive `{archive_sha256}` has an active mandatory Gitleaks hold in session `{}` (cannot be overridden)",
+                        rec.session_id
+                    ),
+                    hint: "redact the flagged secret and re-prepare a clean archive".to_owned(),
+                });
+            }
+
+            if rec.approved_archive_sha256.as_deref() == Some(archive_sha256)
+                && rec.status == SessionStatus::Ready
+            {
+                explicitly_approved_for_exact_archive = true;
+                continue;
+            }
+
+            if rec.status == SessionStatus::Held {
+                let reasons = if rec.hold_reasons.is_empty() {
+                    "human review required".to_owned()
+                } else {
+                    rec.hold_reasons.join("; ")
+                };
+                return Err(CollectorError::SafetyBlock {
+                    code: "archive_held_for_review",
+                    message: format!(
+                        "delivery blocked: archive `{archive_sha256}` is held for human review in session `{}` ({reasons})",
+                        rec.session_id
+                    ),
+                    hint: format!(
+                        "inspect with `trace-collector review {} --workspace {}` and explicitly approve this exact archive with `trace-collector workspace approve {} --archive-sha256 {archive_sha256} --workspace {}`",
+                        rec.session_id,
+                        self.root.display(),
+                        rec.session_id,
+                        self.root.display()
+                    ),
+                });
+            }
+        }
+
+        if has_ignored_file_omission && !explicitly_approved_for_exact_archive {
+            return Err(CollectorError::SafetyBlock {
+                code: "archive_held_for_review",
+                message: format!(
+                    "delivery blocked: archive `{archive_sha256}` contains ignored-file omissions and requires explicit human review approval bound to this exact archive SHA-256"
+                ),
+                hint: format!(
+                    "prepare with `--workspace <dir>`, inspect with `trace-collector review`, and approve with `trace-collector workspace approve <session_id> --archive-sha256 {archive_sha256} --workspace <dir>`"
+                ),
+            });
+        }
+
+        Ok(())
     }
 
     /// Record a human-dismissed non-mandatory warning (`kept_in_clear`).

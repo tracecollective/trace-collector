@@ -316,7 +316,25 @@ pub enum WorkspaceCommand {
         #[arg(long)]
         reason: Option<String>,
 
-        /// Local workspace directory (default: .local/workspace).
+        /// Local workspace directory (default: .tc-workspace).
+        #[arg(long, default_value = DEFAULT_WORKSPACE)]
+        workspace: PathBuf,
+
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Explicitly approve a human-reviewed (non-Gitleaks) hold bound to an exact archive SHA-256.
+    Approve {
+        /// Session ID in the local workspace.
+        session_id: String,
+
+        /// Exact 64-char SHA-256 digest of the reviewed `.tc.tar.zst` archive.
+        #[arg(long)]
+        archive_sha256: String,
+
+        /// Local workspace directory (default: .tc-workspace).
         #[arg(long, default_value = DEFAULT_WORKSPACE)]
         workspace: PathBuf,
 

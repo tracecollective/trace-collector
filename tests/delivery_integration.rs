@@ -31,8 +31,8 @@ use trace_collector::submit::{
 };
 use trace_collector::trufflehog::{CredentialProfile, TrufflehogScanStatus};
 use trace_collector::upload_hf::{
-    HF_SNIFF_MAX_BYTES, HfDerivativeFormat, HfSurface, HfTarget, HfUploadConfig, HfVisibility,
-    plan_hf_upload, preflight_hf_jsonl, upload_to_hf,
+    HF_SNIFF_MAX_BYTES, HfDerivativeFormat, HfTarget, HfUploadConfig, plan_hf_upload,
+    preflight_hf_jsonl, upload_to_hf,
 };
 use trace_collector::upload_tc::{
     TcUploadConfig, UploadFailurePolicy, UploadTier, compute_idempotency_key, resume_state_path,
@@ -579,22 +579,17 @@ async fn hf_buckets_and_datasets_sniff_preflight_private_default_and_zero_tc_lea
     let (pi_plan, _) = plan_hf_upload(&non_native_env, &pi_cfg).expect("pi plan");
     assert_eq!(pi_plan.files[0].strategy, "derivative_pi");
 
-    // 3. HF Storage Bucket upload: defaults private=true, returns /tree/ URL (never /blob/).
+    // 3. Live HF Storage Bucket upload fails closed with clear unsupported-mode error
+    //    (official HF Buckets require Xet `/batch`; `--dry-run` planning remains supported).
     let bucket_transport = MockTransport::new(|req| {
         if req.method == HttpMethod::Get && req.url.ends_with("/api/buckets/alice/traces") {
             return Ok(json_resp(404, &json!({ "error": "not found" })));
         }
-        if req.method == HttpMethod::Post && req.url.ends_with("/api/buckets") {
+        if req.method == HttpMethod::Post && req.url.ends_with("/api/buckets/alice/traces") {
             let body: Value =
                 serde_json::from_slice(&req.body.materialize_bytes().expect("body")).expect("json");
             assert_eq!(body["private"], json!(true), "must default to private=true");
             return Ok(json_resp(201, &json!({ "ok": true })));
-        }
-        if req.method == HttpMethod::Put && req.url.contains("/api/buckets/alice/traces/files/") {
-            let raw =
-                String::from_utf8_lossy(&req.body.materialize_bytes().expect("body")).into_owned();
-            assert!(!raw.contains("tc-client-pipeline-manifest"));
-            return Ok(json_resp(200, &json!({ "ok": true })));
         }
         panic!(
             "unexpected bucket request: {} {}",
@@ -606,22 +601,11 @@ async fn hf_buckets_and_datasets_sniff_preflight_private_default_and_zero_tc_lea
     let mut bucket_cfg = HfUploadConfig::new(bucket_target);
     bucket_cfg.hub_origin = "https://hf.example.test".to_owned();
     bucket_cfg.allow_hf_upload = true;
-    let bucket_receipt = upload_to_hf(&env, &bucket_cfg, "hf-tok", bucket_transport)
+    let bucket_err = upload_to_hf(&env, &bucket_cfg, "hf-tok", bucket_transport)
         .await
-        .expect("bucket upload succeeds");
-    assert_eq!(bucket_receipt.surface, HfSurface::Bucket);
-    assert_eq!(bucket_receipt.visibility, HfVisibility::Private);
-    assert!(
-        bucket_receipt.uploaded_files[0]
-            .viewer_url
-            .contains("/buckets/alice/traces/tree/"),
-        "bucket viewer URL must use /tree/, not /blob/"
-    );
-    assert!(
-        !bucket_receipt.uploaded_files[0]
-            .viewer_url
-            .contains("/blob/")
-    );
+        .expect_err("live HF bucket upload must fail closed until Xet /batch is implemented");
+    assert_eq!(bucket_err.exit_code(), ExitCode::InvalidInput);
+    assert!(bucket_err.to_string().contains("Xet `/batch`"));
 
     // 4. Public HF dataset without --allow-public-hf is refused with SafetyBlock.
     let dataset_target: HfTarget = "hf://datasets/alice/agent-traces".parse().expect("ds");
