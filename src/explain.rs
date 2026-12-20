@@ -178,7 +178,14 @@ pub fn capabilities() -> Capabilities {
             "hf_target_zero_tc_receipt_leakage",
             "hf_default_private_explicit_public_consent",
         ],
-        supported_harnesses: vec!["claude-code", "codex", "pi", "hermes", "antigravity"],
+        supported_harnesses: vec![
+            "claude-code",
+            "codex",
+            "pi",
+            "hermes",
+            "antigravity",
+            "opencode",
+        ],
         archive_format: "trace-collective/envelope-v1 (.tc.tar.zst, zstd -3 --long=27)",
         atif_version: "2.0",
     }

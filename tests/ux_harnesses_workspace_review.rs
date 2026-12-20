@@ -18,6 +18,7 @@ use trace_collector::envelope::{PackageOptions, package_envelope_v1};
 use trace_collector::error::ExitCode;
 use trace_collector::gitleaks::probe_gitleaks;
 use trace_collector::harnesses::hermes::extract_hermes_session_jsonl;
+use trace_collector::harnesses::opencode::{extract_opencode_session_jsonl, is_opencode_sqlite_db};
 use trace_collector::provenance::AllowRoots;
 use trace_collector::redactor::{OpaqueCiphertextPolicy, RedactOptions, redact_jsonl};
 use trace_collector::review_tui::{
@@ -198,6 +199,7 @@ fn discover_supports_pi_hermes_sqlite_and_antigravity_with_strict_allow_roots() 
             pi_dir: Some(pi_dir),
             hermes_db: Some(hermes_db),
             antigravity_dir: Some(ag_dir),
+            opencode_db: None,
         },
     )
     .expect("discover across all harnesses");
@@ -703,7 +705,7 @@ fn cli_workspace_and_review_subcommands_end_to_end() {
     assert_eq!(rej_json["status"], "rejected");
     assert_eq!(rej_json["reason"], "do not share");
 
-    // 6. capabilities --json advertises all 5 harnesses + workspace & review commands
+    // 6. capabilities --json advertises all 6 harnesses + workspace & review commands
     let out = Command::new(bin)
         .args(["capabilities", "--json"])
         .output()
@@ -713,7 +715,7 @@ fn cli_workspace_and_review_subcommands_end_to_end() {
     let harnesses = caps["supported_harnesses"]
         .as_array()
         .expect("harnesses array");
-    assert_eq!(harnesses.len(), 5);
+    assert_eq!(harnesses.len(), 6);
 }
 
 #[test]
@@ -779,5 +781,324 @@ fn held_session_preserves_full_metadata_and_review_artifact() {
     assert_eq!(
         review.hold_reasons,
         vec!["ignored_file_reference_omitted".to_owned()]
+    );
+}
+
+fn create_synthetic_opencode_db(db_path: &Path, allowed_proj: &Path, other_proj: &Path) {
+    let conn = Connection::open(db_path).expect("create synthetic opencode sqlite db");
+    conn.execute_batch(
+        "CREATE TABLE project (
+            id TEXT PRIMARY KEY,
+            worktree TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            sandboxes TEXT NOT NULL
+        );
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            directory TEXT NOT NULL,
+            title TEXT,
+            version TEXT NOT NULL,
+            model TEXT,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL
+        );
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE session (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            directory TEXT NOT NULL,
+            title TEXT NOT NULL,
+            version TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL
+        );
+        CREATE TABLE message (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE part (
+            id TEXT PRIMARY KEY,
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE credential (
+            id TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            value TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL
+        );",
+    )
+    .expect("create opencode schema");
+
+    let allowed_str = allowed_proj.to_string_lossy();
+    let other_str = other_proj.to_string_lossy();
+
+    // v2 allowed session
+    conn.execute(
+        "INSERT INTO session_v2 (id, project_id, slug, directory, title, version, model, time_created, time_updated)
+         VALUES ('oc-v2-allowed', 'proj-1', 'allowed', ?1, 'Fix bug', '1.0', 'anthropic/claude-sonnet-4-20250514', 1000, 1005)",
+        [allowed_str.as_ref()],
+    )
+    .expect("insert v2 allowed");
+    conn.execute(
+        "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+         VALUES ('sm-1', 'oc-v2-allowed', 'user', 1, 1001, 1001, ?1)",
+        [serde_json::json!({
+            "text": "Investigate issue for alice@example.org",
+            "time": 1001
+        })
+        .to_string()],
+    )
+    .expect("insert v2 user msg");
+    let synthetic_pat = format!("{}_{}", "ghp", "abcdefghijklmnopqrstuvwxyz123456");
+    conn.execute(
+        "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+         VALUES ('sm-2', 'oc-v2-allowed', 'assistant', 2, 1002, 1002, ?1)",
+        [serde_json::json!({
+            "model": "anthropic/claude-sonnet-4-20250514",
+            "finish": "stop",
+            "content": [
+                {"type": "text", "text": "Running shell check"},
+                {
+                    "type": "tool",
+                    "id": "call-exec-1",
+                    "name": "execute",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": format!("echo {synthetic_pat}")},
+                        "content": "done"
+                    }
+                }
+            ]
+        })
+        .to_string()],
+    )
+    .expect("insert v2 assistant msg");
+
+    // v2 outside-root session
+    conn.execute(
+        "INSERT INTO session_v2 (id, project_id, slug, directory, title, version, model, time_created, time_updated)
+         VALUES ('oc-v2-other', 'proj-2', 'other', ?1, 'Secret repo', '1.0', 'gpt-5', 2000, 2005)",
+        [other_str.as_ref()],
+    )
+    .expect("insert v2 other");
+    conn.execute(
+        "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+         VALUES ('sm-other', 'oc-v2-other', 'user', 1, 2001, 2001, '{\"text\":\"TOP_SECRET_OTHER_OPENCODE_PROJECT\"}')",
+        [],
+    )
+    .expect("insert v2 other msg");
+
+    // v2 mixed-project row leak attempt (session directory allowed, message data embeds other_proj cwd)
+    conn.execute(
+        "INSERT INTO session_v2 (id, project_id, slug, directory, title, version, model, time_created, time_updated)
+         VALUES ('oc-v2-mixed', 'proj-1', 'mixed', ?1, 'Mixed', '1.0', 'gpt-5', 3000, 3005)",
+        [allowed_str.as_ref()],
+    )
+    .expect("insert v2 mixed");
+    conn.execute(
+        "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+         VALUES ('sm-mixed', 'oc-v2-mixed', 'user', 1, 3001, 3001, ?1)",
+        [serde_json::json!({
+            "cwd": other_str.as_ref(),
+            "text": "Cross-project leak"
+        })
+        .to_string()],
+    )
+    .expect("insert v2 mixed msg");
+
+    // v1 allowed session with message + part
+    conn.execute(
+        "INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+         VALUES ('oc-v1-allowed', 'proj-1', 'v1-allowed', ?1, 'Legacy session', '0.9', 4000, 4005)",
+        [allowed_str.as_ref()],
+    )
+    .expect("insert v1 allowed");
+    conn.execute(
+        "INSERT INTO message (id, session_id, time_created, time_updated, data)
+         VALUES ('m-v1-1', 'oc-v1-allowed', 4001, 4001, ?1)",
+        [serde_json::json!({
+            "role": "assistant",
+            "path": {"cwd": allowed_str.as_ref(), "root": allowed_str.as_ref()}
+        })
+        .to_string()],
+    )
+    .expect("insert v1 msg");
+    conn.execute(
+        "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
+         VALUES ('p-v1-1', 'm-v1-1', 'oc-v1-allowed', 4002, 4002, ?1)",
+        [serde_json::json!({
+            "type": "tool",
+            "callID": "tc-v1-1",
+            "tool": "grep",
+            "state": {"status": "completed", "output": "Found bob@example.org"}
+        })
+        .to_string()],
+    )
+    .expect("insert v1 part");
+
+    // Sensitive unrelated table that must NEVER be touched
+    conn.execute(
+        "INSERT INTO credential (id, label, value, time_created, time_updated)
+         VALUES ('cred-1', 'api', 'OPENCODE_CREDENTIAL_TABLE_SECRET', 1, 1)",
+        [],
+    )
+    .expect("insert credential");
+}
+
+#[test]
+fn opencode_sqlite_enforces_isolation_discovers_and_prepares_atif_v2() {
+    let dir = tempdir().expect("tempdir");
+    let allowed = dir.path().join("allowed_repo");
+    let other = dir.path().join("other_repo");
+    let out_dir = dir.path().join("out");
+    let db_path = dir.path().join("opencode.db");
+    fs::create_dir_all(&allowed).expect("mkdir allowed");
+    fs::create_dir_all(&other).expect("mkdir other");
+    create_synthetic_opencode_db(&db_path, &allowed, &other);
+
+    assert!(is_opencode_sqlite_db(&db_path));
+
+    // Capabilities advertises all 6 harnesses including opencode.
+    let caps = trace_collector::explain::capabilities();
+    assert_eq!(caps.supported_harnesses.len(), 6);
+    assert!(caps.supported_harnesses.contains(&"opencode"));
+
+    let roots = AllowRoots::try_new(&[allowed]).expect("allow roots");
+
+    // 1. Discovery finds only allowed sessions (oc-v2-allowed, oc-v2-mixed, oc-v1-allowed) and skips oc-v2-other.
+    let report = discover_sessions(
+        &roots,
+        &DiscoverOptions {
+            opencode_db: Some(db_path.clone()),
+            ..DiscoverOptions::default()
+        },
+    )
+    .expect("discover opencode");
+    assert_eq!(report.scanned_files, 4);
+    assert_eq!(report.skipped_outside_roots, 1);
+    assert_eq!(report.sessions.len(), 3);
+    assert!(
+        report
+            .sessions
+            .iter()
+            .all(|s| s.harness == Harness::OpenCode)
+    );
+
+    // 2. Empty session ID -> InvalidInput
+    let err = extract_opencode_session_jsonl(&db_path, "", &roots).expect_err("empty session");
+    assert_eq!(err.exit_code(), ExitCode::InvalidInput);
+
+    // 3. Outside-root session -> SafetyBlock
+    let err = extract_opencode_session_jsonl(&db_path, "oc-v2-other", &roots)
+        .expect_err("outside root must fail closed");
+    assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+
+    // 4. Per-row message cwd outside allow_roots -> SafetyBlock
+    let err = extract_opencode_session_jsonl(&db_path, "oc-v2-mixed", &roots)
+        .expect_err("cross-project message row must fail closed");
+    assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+
+    // 5. Symlink refusal
+    #[cfg(unix)]
+    {
+        let link_db = dir.path().join("link-opencode.db");
+        std::os::unix::fs::symlink(&db_path, &link_db).expect("symlink db");
+        let err = extract_opencode_session_jsonl(&link_db, "oc-v2-allowed", &roots)
+            .expect_err("symlink db must fail closed");
+        assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+    }
+
+    // 6. Allowed v2 session extracts cleanly, redacts, and produces ATIF v2.0 actions
+    let jsonl_v2 =
+        extract_opencode_session_jsonl(&db_path, "oc-v2-allowed", &roots).expect("extract v2");
+    assert!(!jsonl_v2.contains("TOP_SECRET_OTHER_OPENCODE_PROJECT"));
+    assert!(!jsonl_v2.contains("OPENCODE_CREDENTIAL_TABLE_SECRET"));
+
+    let redacted_v2 = redact_jsonl(
+        &jsonl_v2,
+        &db_path,
+        &roots,
+        &RulesOnlyDetector,
+        RedactOptions {
+            opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+        },
+    )
+    .expect("redact opencode v2");
+    assert_eq!(redacted_v2.harness, Harness::OpenCode);
+    assert_eq!(redacted_v2.records.len(), 3);
+
+    if probe_gitleaks().available {
+        let pkg = package_envelope_v1(
+            &redacted_v2,
+            &out_dir,
+            PackageOptions {
+                emit_atif: true,
+                ..Default::default()
+            },
+        )
+        .expect("package opencode envelope-v1 + atif");
+        assert_eq!(pkg.primary_harness, "opencode");
+        assert_eq!(pkg.gitleaks.finding_count, 0);
+        let atif_path = pkg.atif_path.expect("atif path");
+        let atif_raw = fs::read_to_string(&atif_path).expect("read atif");
+        let traj: serde_json::Value =
+            serde_json::from_str(atif_raw.lines().nth(1).expect("traj line")).expect("parse traj");
+        let steps = traj["steps"].as_array().expect("steps");
+        assert_eq!(steps[2]["actions"][0]["tool_name"], "execute");
+        assert_eq!(steps[2]["actions"][0]["canonical"], "shell_command");
+        assert!(
+            steps[2]["content"]
+                .as_str()
+                .expect("step 2 content")
+                .contains("[REDACTED:SECRET_TOKEN]")
+        );
+    }
+
+    // 7. Allowed v1 session extracts cleanly and maps `part` tool block into ATIF actions
+    let jsonl_v1 =
+        extract_opencode_session_jsonl(&db_path, "oc-v1-allowed", &roots).expect("extract v1");
+    let redacted_v1 = redact_jsonl(
+        &jsonl_v1,
+        &db_path,
+        &roots,
+        &RulesOnlyDetector,
+        RedactOptions {
+            opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+        },
+    )
+    .expect("redact opencode v1");
+    assert_eq!(redacted_v1.harness, Harness::OpenCode);
+    let atif_v1 = trace_collector::atif::render_atif_v2_jsonl(&redacted_v1, "env-oc-v1")
+        .expect("render opencode v1 atif");
+    let traj_v1: serde_json::Value =
+        serde_json::from_str(atif_v1.lines().nth(1).expect("traj line")).expect("parse traj v1");
+    let steps_v1 = traj_v1["steps"].as_array().expect("steps v1");
+    assert_eq!(steps_v1[1]["actions"][0]["tool_name"], "grep");
+    assert_eq!(steps_v1[1]["actions"][0]["canonical"], "code_search");
+    assert!(
+        steps_v1[1]["content"]
+            .as_str()
+            .expect("v1 content")
+            .contains("[REDACTED:EMAIL]")
     );
 }

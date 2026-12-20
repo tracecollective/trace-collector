@@ -73,7 +73,7 @@ pub enum Command {
         json: bool,
     },
 
-    /// Metadata-only discovery of Claude Code, Codex, Pi, Hermes SQLite, and Antigravity sessions strictly inside --allow-root.
+    /// Metadata-only discovery of Claude Code, Codex, Pi, Hermes SQLite, Antigravity, and OpenCode SQLite sessions strictly inside --allow-root.
     Discover {
         /// Allowed project root directory (repeatable; strictly enforced).
         #[arg(long = "allow-root", required = true)]
@@ -99,6 +99,10 @@ pub enum Command {
         #[arg(long)]
         antigravity_dir: Option<PathBuf>,
 
+        /// Override OpenCode SQLite database path (default: ~/.local/share/opencode/opencode.db).
+        #[arg(long)]
+        opencode_db: Option<PathBuf>,
+
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
@@ -106,7 +110,7 @@ pub enum Command {
 
     /// Redact, verify with mandatory Gitleaks (+ optional standard TruffleHog), and package into envelope-v1 (.tc.tar.zst).
     Prepare {
-        /// Input JSONL trace file (Claude Code, Codex, Pi, Antigravity) or Hermes SQLite DB.
+        /// Input JSONL trace file (Claude Code, Codex, Pi, Antigravity) or SQLite DB (Hermes, OpenCode).
         #[arg(long)]
         source: PathBuf,
 
@@ -118,7 +122,7 @@ pub enum Command {
         #[arg(long)]
         out: PathBuf,
 
-        /// Explicit session ID (required for Hermes SQLite sources; optional for JSONL).
+        /// Explicit session ID (required for Hermes/OpenCode SQLite sources; optional for JSONL).
         #[arg(long)]
         session: Option<String>,
 

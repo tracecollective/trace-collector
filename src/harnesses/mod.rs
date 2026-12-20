@@ -6,6 +6,7 @@
 
 pub mod antigravity;
 pub mod hermes;
+pub mod opencode;
 pub mod pi;
 
 use crate::discover::DiscoveredSession;

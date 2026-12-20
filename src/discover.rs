@@ -5,7 +5,7 @@
 //! whose recorded `cwd` falls outside `--allow-root`.
 
 use crate::error::CollectorError;
-use crate::harnesses::{antigravity, hermes, pi};
+use crate::harnesses::{antigravity, hermes, opencode, pi};
 use crate::provenance::AllowRoots;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -21,6 +21,8 @@ pub enum Harness {
     Pi,
     Hermes,
     Antigravity,
+    #[serde(rename = "opencode")]
+    OpenCode,
     Unknown,
 }
 
@@ -34,6 +36,7 @@ impl Harness {
             Self::Pi => "pi",
             Self::Hermes => "hermes",
             Self::Antigravity => "antigravity",
+            Self::OpenCode => "opencode",
             Self::Unknown => "unknown",
         }
     }
@@ -47,6 +50,7 @@ impl Harness {
             Self::Pi => "pi-session-jsonl",
             Self::Hermes => "hermes-sqlite-jsonl",
             Self::Antigravity => "antigravity-transcript-jsonl",
+            Self::OpenCode => "opencode-sqlite-jsonl",
             Self::Unknown => "generic-jsonl",
         }
     }
@@ -82,11 +86,13 @@ pub struct DiscoverOptions {
     pub pi_dir: Option<PathBuf>,
     pub hermes_db: Option<PathBuf>,
     pub antigravity_dir: Option<PathBuf>,
+    pub opencode_db: Option<PathBuf>,
 }
 
 impl DiscoverOptions {
     /// Default discovery roots (`~/.claude/projects`, `~/.codex/sessions`,
-    /// `~/.pi/agent/sessions`, `~/.hermes/state.db`, `~/.gemini/antigravity-cli/brain`).
+    /// `~/.pi/agent/sessions`, `~/.hermes/state.db`, `~/.gemini/antigravity-cli/brain`,
+    /// `~/.local/share/opencode/opencode.db`).
     #[must_use]
     pub fn with_defaults(
         claude_dir: Option<PathBuf>,
@@ -94,8 +100,12 @@ impl DiscoverOptions {
         pi_dir: Option<PathBuf>,
         hermes_db: Option<PathBuf>,
         antigravity_dir: Option<PathBuf>,
+        opencode_db: Option<PathBuf>,
     ) -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from);
+        let xdg_data = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         let claude = claude_dir.or_else(|| home.as_ref().map(|h| h.join(".claude/projects")));
         let codex = codex_dir.or_else(|| home.as_ref().map(|h| h.join(".codex/sessions")));
         let pi = pi_dir.or_else(|| home.as_ref().map(|h| h.join(".pi/agent/sessions")));
@@ -104,12 +114,22 @@ impl DiscoverOptions {
             home.as_ref()
                 .map(|h| h.join(".gemini/antigravity-cli/brain"))
         });
+        let opencode = opencode_db.or_else(|| {
+            xdg_data
+                .as_ref()
+                .map(|d| d.join("opencode/opencode.db"))
+                .or_else(|| {
+                    home.as_ref()
+                        .map(|h| h.join(".local/share/opencode/opencode.db"))
+                })
+        });
         Self {
             claude_dir: claude,
             codex_dir: codex,
             pi_dir: pi,
             hermes_db: hermes,
             antigravity_dir: antigravity,
+            opencode_db: opencode,
         }
     }
 }
@@ -191,6 +211,15 @@ pub fn discover_sessions(
         scanned_files += ag_res.scanned;
         skipped_outside_roots += ag_res.skipped_outside_roots;
         sessions.extend(ag_res.sessions);
+    }
+
+    if let Some(db_path) = &opts.opencode_db
+        && db_path.exists()
+    {
+        let oc_res = opencode::discover_opencode_sessions(db_path, allow_roots)?;
+        scanned_files += oc_res.scanned;
+        skipped_outside_roots += oc_res.skipped_outside_roots;
+        sessions.extend(oc_res.sessions);
     }
 
     sessions.sort_by(|a, b| {
@@ -309,6 +338,9 @@ pub fn extract_cwd(val: &serde_json::Value) -> Option<&str> {
 /// Detect harness dialect from a parsed JSONL record.
 #[must_use]
 pub fn detect_harness_from_value(val: &serde_json::Value) -> Harness {
+    if opencode::is_opencode_record(val) {
+        return Harness::OpenCode;
+    }
     if hermes::is_hermes_record(val) {
         return Harness::Hermes;
     }

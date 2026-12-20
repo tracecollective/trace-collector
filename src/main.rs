@@ -16,6 +16,7 @@ use trace_collector::envelope::{PackageOptions, package_envelope_v1};
 use trace_collector::error::{CollectorError, ExitCode};
 use trace_collector::explain::{capabilities, format_explain, get_explain};
 use trace_collector::harnesses::hermes::{extract_hermes_session_jsonl, is_sqlite_source};
+use trace_collector::harnesses::opencode::{extract_opencode_session_jsonl, is_opencode_sqlite_db};
 use trace_collector::http_transport::{HttpTransport, ReqwestTransport, read_private_token_file};
 use trace_collector::provenance::AllowRoots;
 use trace_collector::redactor::{RedactOptions, redact_jsonl};
@@ -92,6 +93,7 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             pi_dir,
             hermes_db,
             antigravity_dir,
+            opencode_db,
             json,
         } => {
             let roots = AllowRoots::try_new(&allow_roots)?;
@@ -101,6 +103,7 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                 pi_dir,
                 hermes_db,
                 antigravity_dir,
+                opencode_db,
             );
             let report = discover_sessions(&roots, &opts)?;
             if json {
@@ -125,7 +128,11 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             let roots = AllowRoots::try_new(&allow_roots)?;
             let raw_jsonl = if is_sqlite_source(&source) {
                 let sid = session.as_deref().unwrap_or("");
-                extract_hermes_session_jsonl(&source, sid, &roots)?
+                if is_opencode_sqlite_db(&source) {
+                    extract_opencode_session_jsonl(&source, sid, &roots)?
+                } else {
+                    extract_hermes_session_jsonl(&source, sid, &roots)?
+                }
             } else {
                 fs::read_to_string(&source).map_err(|e| CollectorError::io(&source, e))?
             };

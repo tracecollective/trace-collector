@@ -16,12 +16,18 @@ use clap::ValueEnum;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Maximum recursion depth for decoding nested JSON-in-string fields.
 const MAX_NESTED_JSON_DEPTH: usize = 4;
+
+/// Maximum number of unique string leaves cached in the per-session dedup table.
+const MAX_DEDUP_CACHE_ENTRIES: usize = 65_536;
+
+/// Maximum total UTF-8 bytes indexed in the per-session dedup table (64 MiB).
+const MAX_DEDUP_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Policy for uninspectable encrypted reasoning/thinking blobs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize)]
@@ -94,7 +100,6 @@ struct LeafEntry {
     pointer: String,
     atif_pointer: String,
     text: String,
-    locked_credential_spans: Vec<Span>,
     sensitive_key_label: Option<SpanLabel>,
 }
 
@@ -247,14 +252,54 @@ pub fn redact_jsonl(
         );
     }
 
-    // Pass 2: Batched neural + deterministic detection across all top-level & nested leaves.
-    let slices: Vec<&str> = leaves.iter().map(|l| l.text.as_str()).collect();
-    let detected = detector.detect_batch(&slices)?;
+    // Pass 2: Per-session bounded deduplication cache + batched neural & deterministic detection
+    // across all top-level & nested leaves. Identical repeated strings (system prompts, tool
+    // definitions, repeated tool outputs/paths) only run through `eg2cpu` + `trace_rules` ONCE.
+    let mut dedup_map: HashMap<&str, usize> = HashMap::new();
+    let mut dedup_bytes: usize = 0;
+    let mut unique_slices: Vec<&str> = Vec::new();
+    let mut leaf_to_unique: Vec<usize> = Vec::with_capacity(leaves.len());
+
+    for leaf in &leaves {
+        let s = leaf.text.as_str();
+        if let Some(&u_idx) = dedup_map.get(s) {
+            leaf_to_unique.push(u_idx);
+        } else {
+            let u_idx = unique_slices.len();
+            unique_slices.push(s);
+            if dedup_map.len() < MAX_DEDUP_CACHE_ENTRIES
+                && dedup_bytes.saturating_add(s.len()) <= MAX_DEDUP_CACHE_BYTES
+            {
+                dedup_map.insert(s, u_idx);
+                dedup_bytes = dedup_bytes.saturating_add(s.len());
+            }
+            leaf_to_unique.push(u_idx);
+        }
+    }
+
+    let unique_detected = detector.detect_batch(&unique_slices)?;
+
+    // Capture locked credential spans from deterministic credential rules ONCE per unique leaf
+    // so semantic vetoes can never drop a real credential.
+    let unique_locked: Vec<Vec<Span>> = unique_slices
+        .iter()
+        .map(|s| {
+            trace_rules::rule_spans(s)
+                .into_iter()
+                .filter(|sp| sp.label.is_secret())
+                .map(|mut sp| {
+                    sp.locked = !is_obviously_public_shape(&s[sp.start..sp.end]);
+                    sp
+                })
+                .filter(|sp| sp.locked)
+                .collect()
+        })
+        .collect();
 
     // Pass 3: Merge locked credential spans with detector output and write back.
-    for (leaf, det_spans) in leaves.iter().zip(detected) {
-        let mut combined = det_spans;
-        combined.extend(leaf.locked_credential_spans.iter().cloned());
+    for (leaf, &u_idx) in leaves.iter().zip(&leaf_to_unique) {
+        let mut combined = unique_detected[u_idx].clone();
+        combined.extend(unique_locked[u_idx].iter().cloned());
         if let Some(key_label) = leaf.sensitive_key_label
             && !leaf.text.trim().is_empty()
             && !looks_like_reference(leaf.text.trim())
@@ -404,12 +449,41 @@ fn walk_collect(
                 }
             }
 
+            let is_tool_object = matches!(
+                map.get("type").and_then(Value::as_str),
+                Some(
+                    "tool_use"
+                        | "toolCall"
+                        | "tool_call"
+                        | "tool"
+                        | "function_call"
+                        | "custom_tool_call"
+                )
+            );
             let keys: Vec<String> = map.keys().cloned().collect();
             for k in keys {
                 if let Some(child) = map.get_mut(&k) {
                     let child_ptr = append_pointer(pointer, &k);
                     let child_atif = append_pointer(atif_pointer, &k);
-                    if walk_collect(child, target, &child_ptr, &child_atif, Some(&k), depth, ctx) {
+                    let effective_key = if k == "name"
+                        && (is_tool_object
+                            || child_ptr.ends_with("/function/name")
+                            || child_ptr.ends_with("/tool_use/name")
+                            || child_ptr.ends_with("/payload/name"))
+                    {
+                        "tool_name"
+                    } else {
+                        k.as_str()
+                    };
+                    if walk_collect(
+                        child,
+                        target,
+                        &child_ptr,
+                        &child_atif,
+                        Some(effective_key),
+                        depth,
+                        ctx,
+                    ) {
                         mutated = true;
                     }
                 }
@@ -450,7 +524,7 @@ fn walk_collect(
                 }
                 return mutated;
             }
-            if is_structural_schema_key(key_name) {
+            if is_structural_metadata_key(key_name) && is_safe_metadata_identifier(s) {
                 return false;
             }
 
@@ -507,25 +581,12 @@ fn walk_collect(
                 return false;
             }
 
-            // Capture locked credential spans from deterministic credential rules so
-            // semantic vetoes can never drop a real credential.
-            let locked_credential_spans: Vec<Span> = trace_rules::rule_spans(s)
-                .into_iter()
-                .filter(|sp| sp.label.is_secret())
-                .map(|mut sp| {
-                    sp.locked = !is_obviously_public_shape(&s[sp.start..sp.end]);
-                    sp
-                })
-                .filter(|sp| sp.locked)
-                .collect();
-
             ctx.leaves.push(LeafEntry {
                 rec_idx: ctx.rec_idx,
                 target,
                 pointer: pointer.to_owned(),
                 atif_pointer: atif_pointer.to_owned(),
                 text: s.clone(),
-                locked_credential_spans,
                 sensitive_key_label: key_name.and_then(sensitive_key_label),
             });
         }
@@ -695,24 +756,86 @@ fn is_opaque_ciphertext_field(key_name: Option<&str>, pointer: &str) -> bool {
     false
 }
 
-fn is_structural_schema_key(key_name: Option<&str>) -> bool {
+fn is_structural_metadata_key(key_name: Option<&str>) -> bool {
     matches!(
         key_name,
         Some(
             "type"
                 | "role"
                 | "timestamp"
+                | "created_at"
+                | "updated_at"
+                | "time_created"
+                | "time_updated"
                 | "uuid"
                 | "parentUuid"
+                | "parentId"
+                | "parent_id"
                 | "sessionId"
+                | "session_id"
+                | "conversationId"
+                | "conversation_id"
+                | "responseId"
+                | "response_id"
+                | "messageId"
+                | "message_id"
+                | "requestId"
+                | "request_id"
                 | "call_id"
+                | "callId"
+                | "callID"
+                | "tool_call_id"
+                | "toolCallId"
+                | "tool_use_id"
                 | "id"
                 | "version"
                 | "status"
                 | "stop_reason"
+                | "stopReason"
+                | "finish_reason"
+                | "finishReason"
+                | "finish"
+                | "rawFinish"
                 | "kind"
+                | "harness"
+                | "model"
+                | "modelId"
+                | "model_id"
+                | "provider"
+                | "providerId"
+                | "provider_id"
+                | "api"
+                | "agent"
+                | "slug"
+                | "strategy"
+                | "vcs"
+                | "delivery"
+                | "outcome"
+                | "schema"
+                | "tool_name"
+                | "tool"
         )
     )
+}
+
+/// Return `true` ONLY when a structural metadata value looks like a safe, short,
+/// single-token identifier (e.g., model ID, UUID, ISO-8601 timestamp, harness name,
+/// stop reason) AND contains ZERO deterministic `trace_rules` secret/PII matches.
+///
+/// Any free-form text, email (`@`), URL (`://`), base64/kv (`=`), or deterministic
+/// secret/PII pattern returns `false` so it ALWAYS goes through full neural + rule
+/// redaction (and mandatory Gitleaks always scans final outbound bytes regardless).
+fn is_safe_metadata_identifier(val: &str) -> bool {
+    if val.is_empty() || val.len() > 160 || val.contains("://") {
+        return false;
+    }
+    if !val
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'+'))
+    {
+        return false;
+    }
+    trace_rules::rule_spans(val).is_empty()
 }
 
 fn append_pointer(base: &str, token: &str) -> String {
@@ -983,5 +1106,172 @@ mod tests {
         assert!(text_out.contains("[REDACTED:EMAIL]"));
         assert!(!text_out.contains("alice@example.org"));
         assert!(!text_out.contains("BBBBBBBB"));
+    }
+
+    /// Mock aggressive NER detector that flags EVERY non-empty string it receives as `PERSON`
+    /// (in addition to `trace_rules`), plus counts exact `detect_batch` input items.
+    struct CountingAggressiveNer {
+        total_inputs: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingAggressiveNer {
+        fn new() -> Self {
+            Self {
+                total_inputs: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn count(&self) -> usize {
+            self.total_inputs.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl PiiDetector for CountingAggressiveNer {
+        fn name(&self) -> &'static str {
+            "counting-aggressive-ner"
+        }
+
+        fn detect_batch(&self, texts: &[&str]) -> Result<Vec<Vec<Span>>, CollectorError> {
+            self.total_inputs
+                .fetch_add(texts.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(texts
+                .iter()
+                .map(|text| {
+                    let mut spans = trace_rules::rule_spans(text);
+                    if spans.is_empty() && !text.is_empty() {
+                        spans.push(Span::pii(0, text.len(), SpanLabel::Person));
+                    }
+                    spans
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn structural_metadata_allowlist_preserves_safe_ids_but_catches_stuffed_secrets_and_pii() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).expect("mkdir");
+        let trace_path = root.join("session.jsonl");
+        let allow = AllowRoots::try_new(std::slice::from_ref(&root)).expect("allow");
+
+        let synthetic_pat = format!("{}_{}", "ghp", "abcdefghijklmnopqrstuvwxyz123456");
+        let line1 = serde_json::json!({
+            "type": "message",
+            "harness": "antigravity",
+            "session_id": "ses_01JXYZ999",
+            "parentId": "msg_parent_001",
+            "responseId": "resp_abc123",
+            "model": "anthropic/claude-sonnet-4-20250514",
+            "modelId": "gemini-2.5-pro",
+            "finish_reason": "end_turn",
+            "cwd": root.display().to_string(),
+            "content": "Hello from Alice"
+        });
+        let line2 = serde_json::json!({
+            "type": "message",
+            "harness": "antigravity",
+            "session_id": synthetic_pat,
+            "modelId": "alice@example.org",
+            "responseId": "Call John Smith at 555-867-5309",
+            "parentId": "198.51.100.42",
+            "cwd": root.display().to_string(),
+            "content": "Normal text"
+        });
+        let raw = format!("{line1}\n{line2}\n");
+
+        let det = CountingAggressiveNer::new();
+        let res = redact_jsonl(
+            &raw,
+            &trace_path,
+            &allow,
+            &det,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("redact metadata test");
+
+        // Safe structural metadata stays 100% intact even under an aggressive NER model!
+        assert_eq!(res.records[0]["harness"], "antigravity");
+        assert_eq!(res.records[0]["session_id"], "ses_01JXYZ999");
+        assert_eq!(res.records[0]["parentId"], "msg_parent_001");
+        assert_eq!(res.records[0]["responseId"], "resp_abc123");
+        assert_eq!(
+            res.records[0]["model"],
+            "anthropic/claude-sonnet-4-20250514"
+        );
+        assert_eq!(res.records[0]["modelId"], "gemini-2.5-pro");
+        assert_eq!(res.records[0]["finish_reason"], "end_turn");
+        // Regular message content STILL goes through neural NER!
+        assert_eq!(res.records[0]["content"], "[REDACTED:PERSON]");
+
+        // Secrets & PII accidentally stuffed into metadata fields MUST STILL be caught!
+        assert_eq!(res.records[1]["session_id"], "[REDACTED:SECRET_TOKEN]");
+        assert_eq!(res.records[1]["modelId"], "[REDACTED:EMAIL]");
+        assert_eq!(res.records[1]["parentId"], "[REDACTED:IP_ADDRESS]");
+        assert!(
+            res.records[1]["responseId"]
+                .as_str()
+                .expect("responseId")
+                .contains("[REDACTED:PHONE]")
+        );
+    }
+
+    #[test]
+    fn repeated_string_dedup_cache_runs_detector_once_and_preserves_exact_output() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).expect("mkdir");
+        let trace_path = root.join("repeated.jsonl");
+        let allow = AllowRoots::try_new(std::slice::from_ref(&root)).expect("allow");
+
+        let repeated_prompt = "System instructions for alice@example.org across every turn.";
+        let mut lines = Vec::new();
+        for i in 0..50 {
+            lines.push(
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": "dedup-sess-1",
+                    "cwd": root.display().to_string(),
+                    "message": {
+                        "role": "user",
+                        "content": repeated_prompt,
+                        "turn_note": format!("turn-{i}")
+                    }
+                })
+                .to_string(),
+            );
+        }
+        let raw = lines.join("\n") + "\n";
+
+        let det = CountingAggressiveNer::new();
+        let res = redact_jsonl(
+            &raw,
+            &trace_path,
+            &allow,
+            &det,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("redact repeated");
+
+        // Total leaves = 50 cwd + 50 repeated_prompt + 50 turn_note = 150 leaves,
+        // but unique leaves = 1 cwd + 1 repeated_prompt + 50 turn_note = 52!
+        assert_eq!(res.scanned_string_leaves, 150);
+        assert_eq!(
+            det.count(),
+            52,
+            "identical repeated strings must only run through detector ONCE per session"
+        );
+        for rec in &res.records {
+            assert_eq!(
+                rec.pointer("/message/content"),
+                Some(&Value::String(
+                    "System instructions for [REDACTED:EMAIL] across every turn.".to_owned()
+                ))
+            );
+        }
     }
 }
