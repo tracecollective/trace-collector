@@ -529,6 +529,22 @@ fn walk_collect(
                 }
                 return mutated;
             }
+            if is_workspace_path_field(key_name, pointer) {
+                *s = "[OMITTED:workspace_path]".to_owned();
+                *ctx.omissions
+                    .entry("workspace_path".to_owned())
+                    .or_insert(0) += 1;
+                ctx.modifications.insert(
+                    atif_pointer.to_owned(),
+                    FieldModification {
+                        strategy: "omitted",
+                        reason: "policy",
+                        code: "WORKSPACE_PATH".to_owned(),
+                        count: 1,
+                    },
+                );
+                return true;
+            }
             if is_pseudonymized_id_key(key_name) && is_safe_metadata_identifier(s) {
                 *s = pseudonymize_source_id(ctx.session_id_salt, s);
                 return true;
@@ -761,6 +777,44 @@ fn is_opaque_ciphertext_field(key_name: Option<&str>, pointer: &str) -> bool {
     if key_name == Some("signature") {
         let lower = pointer.to_ascii_lowercase();
         return lower.contains("thinking") || lower.contains("reasoning");
+    }
+    false
+}
+
+/// Return `true` if this string field carries identifying host/project/worktree
+/// directory metadata (`cwd`, `working_directory`, `workspace`, `workspace_roots/*`,
+/// `directory`, `project_root`, etc.). Validated against `--allow-root` BEFORE
+/// redaction, then omitted as `[OMITTED:workspace_path]` so raw host paths,
+/// private project names, worktree names, and thread/workspace directory IDs
+/// never survive in prepared native JSONL, ATIF, or sidecars.
+fn is_workspace_path_field(key_name: Option<&str>, pointer: &str) -> bool {
+    if matches!(
+        key_name,
+        Some(
+            "cwd"
+                | "working_directory"
+                | "workspace"
+                | "workspace_dir"
+                | "workspace_path"
+                | "workspace_root"
+                | "project_root"
+                | "project_dir"
+                | "project_path"
+                | "directory"
+                | "worktree"
+                | "repo_root"
+        )
+    ) {
+        return true;
+    }
+    if pointer.ends_with("/path/root")
+        || pointer.ends_with("/session/path")
+        || pointer.contains("/workspace_roots/")
+        || pointer.contains("/workspaces/")
+        || pointer.contains("/active_workspaces/")
+        || pointer.contains("/sandboxes/")
+    {
+        return true;
     }
     false
 }
@@ -1297,15 +1351,16 @@ mod tests {
         )
         .expect("redact repeated");
 
-        // Total leaves = 50 cwd + 50 repeated_prompt + 50 turn_note = 150 leaves,
-        // but unique leaves = 1 cwd + 1 repeated_prompt + 50 turn_note = 52!
-        assert_eq!(res.scanned_string_leaves, 150);
+        // Total leaves = 50 repeated_prompt + 50 turn_note = 100 leaves (`cwd` is omitted
+        // as `[OMITTED:workspace_path]` before NER), and unique leaves = 1 + 50 = 51!
+        assert_eq!(res.scanned_string_leaves, 100);
         assert_eq!(
             det.count(),
-            52,
+            51,
             "identical repeated strings must only run through detector ONCE per session"
         );
         for rec in &res.records {
+            assert_eq!(rec["cwd"], "[OMITTED:workspace_path]");
             assert_eq!(
                 rec.pointer("/message/content"),
                 Some(&Value::String(

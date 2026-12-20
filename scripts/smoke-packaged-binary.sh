@@ -71,7 +71,7 @@ if [[ -z "${MODEL_DIR}" || ( ! -f "${MODEL_DIR}/model.safetensors" && ! -f "${MO
   exit 0
 fi
 
-WORK="${TMPDIR_ROOT}/work"
+WORK="${TMPDIR_ROOT}/SynthSmokeProject/synth_ws_01"
 mkdir -p "${WORK}"
 printf 'vault.txt\n' > "${WORK}/.tcignore"
 
@@ -113,8 +113,9 @@ assert actual_rev.startswith("sha256:"), eg2
 if expected_rev:
     assert actual_rev == expected_rev, f"model_revision mismatch: got {actual_rev}, expected {expected_rev}"
 raw = subprocess.check_output(["tar", "--zstd", "-xOf", sys.argv[2], "data/m001-primary.jsonl"], text=True)
-for forbidden in ("marcus@example.org", "Holloway", "78701", "smoke-sess-1"):
+for forbidden in ("marcus@example.org", "Holloway", "78701", "smoke-sess-1", "SynthSmokeProject", "synth_ws_01"):
     assert forbidden not in raw, f"leaked fragment {forbidden!r} in final archive!"
+assert "[OMITTED:workspace_path]" in raw, "expected [OMITTED:workspace_path] in primary JSONL"
 print(f"[smoke] receipt evidence ({actual_rev[:20]}...) & final archive bytes PASS")
 PY
 

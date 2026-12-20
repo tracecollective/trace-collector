@@ -253,3 +253,129 @@ fn cli_binary_contracts_and_outside_allow_root_block() {
     assert_eq!(res.exit_code(), ExitCode::SafetyBlock);
     assert!(!out_dir.exists());
 }
+
+#[test]
+fn workspace_path_metadata_is_omitted_from_final_archive_atif_sidecar_and_review() {
+    if !probe_gitleaks().available {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let proj = dir.path().join("SynthProjectName").join("synth_dir_id_01");
+    let out_dir = dir.path().join("prepared");
+    fs::create_dir_all(&proj).expect("mkdir proj");
+    let trace_path = proj.join("claude.jsonl");
+    let cwd_str = proj.display().to_string();
+
+    let raw = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "type": "user",
+            "sessionId": "synth-sess-cwd-1",
+            "cwd": cwd_str,
+            "workspace_roots": [cwd_str],
+            "message": { "role": "user", "content": "Print hello world." }
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": "synth-sess-cwd-1",
+            "cwd": cwd_str,
+            "directory": cwd_str,
+            "message": { "role": "assistant", "content": "Hello world!" }
+        })
+    );
+    fs::write(&trace_path, &raw).expect("write trace");
+
+    // 1. allow_roots still validates against the ORIGINAL cwd (wrong root fails closed).
+    let other_root = dir.path().join("unrelated_root");
+    fs::create_dir_all(&other_root).expect("mkdir other");
+    let err = redact_jsonl(
+        &raw,
+        &trace_path,
+        &AllowRoots::try_new(&[other_root]).expect("other allow"),
+        &RulesOnlyDetector,
+        RedactOptions {
+            opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+        },
+    )
+    .expect_err("must still reject mismatched allow_root before omitting cwd");
+    assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+
+    // 2. With matching allow_root, prepare emits archive + ATIF + sidecar with ZERO raw cwd segments!
+    let redacted = redact_jsonl(
+        &raw,
+        &trace_path,
+        &AllowRoots::try_new(std::slice::from_ref(&proj)).expect("allow"),
+        &RulesOnlyDetector,
+        RedactOptions {
+            opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+        },
+    )
+    .expect("redact");
+    assert!(
+        redacted
+            .omissions
+            .get("workspace_path")
+            .copied()
+            .unwrap_or(0)
+            >= 4
+    );
+
+    let pkg = package_envelope_v1(
+        &redacted,
+        &out_dir,
+        PackageOptions {
+            emit_atif: true,
+            ..Default::default()
+        },
+    )
+    .expect("package");
+
+    // Decompress `.tc.tar.zst` and inspect EVERY member byte-for-byte.
+    let file = File::open(&pkg.archive_path).expect("open archive");
+    let decoder = zstd::stream::read::Decoder::new(file).expect("zstd decoder");
+    let mut archive = tar::Archive::new(decoder);
+    let mut primary_body = String::new();
+    for entry_res in archive.entries().expect("entries") {
+        let mut entry = entry_res.expect("entry");
+        let name = entry.path().expect("path").to_string_lossy().into_owned();
+        let mut body = String::new();
+        entry.read_to_string(&mut body).expect("read entry");
+        for forbidden in ["SynthProjectName", "synth_dir_id_01", cwd_str.as_str()] {
+            assert!(
+                !body.contains(forbidden),
+                "raw workspace path segment `{forbidden}` leaked into archive member `{name}`!"
+            );
+        }
+        if name == "data/m001-primary.jsonl" {
+            primary_body = body;
+        }
+    }
+    assert!(primary_body.contains("[OMITTED:workspace_path]"));
+
+    // Standalone ATIF + private sidecar must also contain ZERO raw cwd segments.
+    let atif_raw = fs::read_to_string(pkg.atif_path.expect("atif path")).expect("read atif");
+    let sidecar_raw = fs::read_to_string(&pkg.pipeline_manifest_path).expect("read sidecar");
+    for (label, txt) in [("atif", &atif_raw), ("sidecar", &sidecar_raw)] {
+        for forbidden in ["SynthProjectName", "synth_dir_id_01", cwd_str.as_str()] {
+            assert!(
+                !txt.contains(forbidden),
+                "raw workspace path segment `{forbidden}` leaked into {label}!"
+            );
+        }
+    }
+
+    // `review ./prepared` rendered text must also contain ZERO raw cwd segments.
+    let review = trace_collector::review_tui::load_review_target(
+        &out_dir.to_string_lossy(),
+        &dir.path().join("ws"),
+    )
+    .expect("load review");
+    let rendered = review.render_text(trace_collector::review_tui::ColorMode::Plain);
+    for forbidden in ["SynthProjectName", "synth_dir_id_01"] {
+        assert!(
+            !rendered.contains(forbidden),
+            "raw workspace path segment `{forbidden}` leaked into review output!"
+        );
+    }
+}

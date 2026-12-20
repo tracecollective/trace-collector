@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/tracecollective/trace-collector/mai
 
 ### Build from Source
 
-Requires Rust 1.88+ and `gitleaks` on `PATH` (or `TC_GITLEAKS_BIN`):
+Requires Rust 1.89+ and `gitleaks` on `PATH` (or `TC_GITLEAKS_BIN`):
 
 ```bash
 cargo build --release
