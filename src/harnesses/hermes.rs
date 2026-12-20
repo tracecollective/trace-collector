@@ -146,26 +146,18 @@ fn row_to_map(
     Ok(map)
 }
 
-fn extract_cwd_from_row(map: &Map<String, Value>) -> Option<PathBuf> {
-    for key in ["cwd", "working_directory", "workspace", "project_path"] {
-        if let Some(s) = map.get(key).and_then(Value::as_str)
-            && !s.trim().is_empty()
-        {
-            return Some(PathBuf::from(s.trim()));
-        }
-    }
+fn extract_cwds_from_row(map: &Map<String, Value>) -> Vec<PathBuf> {
+    let mut cwds = crate::redactor::extract_all_workspace_paths(&Value::Object(map.clone()));
     if let Some(meta_str) = map.get("metadata").and_then(Value::as_str)
         && let Ok(meta_val) = serde_json::from_str::<Value>(meta_str)
     {
-        for key in ["cwd", "working_directory", "workspace", "project_path"] {
-            if let Some(s) = meta_val.get(key).and_then(Value::as_str)
-                && !s.trim().is_empty()
-            {
-                return Some(PathBuf::from(s.trim()));
+        for path in crate::redactor::extract_all_workspace_paths(&meta_val) {
+            if !cwds.contains(&path) {
+                cwds.push(path);
             }
         }
     }
-    None
+    cwds
 }
 
 /// Discover Hermes SQLite sessions whose per-row `cwd`/workspace matches `allow_roots`.
@@ -226,11 +218,12 @@ pub fn discover_hermes_sessions(
             result.skipped_outside_roots += 1;
             continue;
         };
-        let Some(cwd) = extract_cwd_from_row(&map) else {
+        let cwds = extract_cwds_from_row(&map);
+        let Some(cwd) = cwds.first().cloned() else {
             result.skipped_outside_roots += 1;
             continue;
         };
-        if !allow_roots.contains(&cwd) {
+        if !cwds.iter().all(|p| allow_roots.contains(p)) {
             result.skipped_outside_roots += 1;
             continue;
         }
@@ -344,7 +337,8 @@ pub fn extract_hermes_session_jsonl(
         });
     }
 
-    let Some(session_cwd) = extract_cwd_from_row(&session_map) else {
+    let session_cwds = extract_cwds_from_row(&session_map);
+    let Some(session_cwd) = session_cwds.first().cloned() else {
         return Err(CollectorError::SafetyBlock {
             code: "outside_allow_roots",
             message: format!(
@@ -354,18 +348,20 @@ pub fn extract_hermes_session_jsonl(
                 .to_owned(),
         });
     };
-    if !allow_roots.contains(&session_cwd) {
-        return Err(CollectorError::SafetyBlock {
-            code: "outside_allow_roots",
-            message: format!(
-                "Hermes session `{sid}` cwd '{}' is outside --allow-root",
-                session_cwd.display()
-            ),
-            hint: format!(
-                "pass --allow-root {} if you intentionally want to prepare this project's session",
-                session_cwd.display()
-            ),
-        });
+    for cwd in &session_cwds {
+        if !allow_roots.contains(cwd) {
+            return Err(CollectorError::SafetyBlock {
+                code: "outside_allow_roots",
+                message: format!(
+                    "Hermes session `{sid}` cwd '{}' is outside --allow-root",
+                    cwd.display()
+                ),
+                hint: format!(
+                    "pass --allow-root {} if you intentionally want to prepare this project's session",
+                    cwd.display()
+                ),
+            });
+        }
     }
 
     let mut lines: Vec<String> = Vec::new();
@@ -402,17 +398,17 @@ pub fn extract_hermes_session_jsonl(
         hint: "verify Hermes SQLite database integrity".to_owned(),
     })? {
         let msg_map = row_to_map(row, &m_col_names)?;
-        if let Some(row_cwd) = extract_cwd_from_row(&msg_map)
-            && !allow_roots.contains(&row_cwd)
-        {
-            return Err(CollectorError::SafetyBlock {
-                code: "outside_allow_roots",
-                message: format!(
-                    "Hermes message row in session `{sid}` references cwd '{}' outside --allow-root",
-                    row_cwd.display()
-                ),
-                hint: "refusing mixed-project rows from Hermes SQLite database".to_owned(),
-            });
+        for row_cwd in extract_cwds_from_row(&msg_map) {
+            if !allow_roots.contains(&row_cwd) {
+                return Err(CollectorError::SafetyBlock {
+                    code: "outside_allow_roots",
+                    message: format!(
+                        "Hermes message row in session `{sid}` references cwd '{}' outside --allow-root",
+                        row_cwd.display()
+                    ),
+                    hint: "refusing mixed-project rows from Hermes SQLite database".to_owned(),
+                });
+            }
         }
         let mut record = Map::new();
         record.insert("type".to_owned(), Value::String("message".to_owned()));

@@ -81,11 +81,11 @@ pub fn discover_pi_sessions(
             result.skipped_outside_roots += 1;
             continue;
         };
-        let Some(cwd) = meta.cwd else {
+        let Some(cwd) = meta.cwds.first().cloned() else {
             result.skipped_outside_roots += 1;
             continue;
         };
-        if !allow_roots.contains(&cwd) {
+        if !meta.cwds.iter().all(|p| allow_roots.contains(p)) {
             result.skipped_outside_roots += 1;
             continue;
         }
@@ -105,7 +105,7 @@ pub fn discover_pi_sessions(
 }
 
 struct PiMeta {
-    cwd: Option<PathBuf>,
+    cwds: Vec<PathBuf>,
     session_id: Option<String>,
     size_bytes: u64,
     record_count: usize,
@@ -116,7 +116,7 @@ fn inspect_pi_file(path: &Path) -> Result<PiMeta, CollectorError> {
     let file = File::open(path).map_err(|e| CollectorError::io(path, e))?;
     let reader = BufReader::new(file);
 
-    let mut cwd: Option<PathBuf> = None;
+    let mut cwds: Vec<PathBuf> = Vec::new();
     let mut session_id: Option<String> = None;
     let mut record_count = 0usize;
 
@@ -127,14 +127,13 @@ fn inspect_pi_file(path: &Path) -> Result<PiMeta, CollectorError> {
             continue;
         }
         record_count += 1;
-        if (cwd.is_none() || session_id.is_none())
-            && record_count <= 16
+        if record_count <= 16
             && let Ok(val) = serde_json::from_str::<Value>(trimmed)
         {
-            if cwd.is_none()
-                && let Some(found) = extract_pi_cwd(&val)
-            {
-                cwd = Some(PathBuf::from(found));
+            for found in crate::redactor::extract_all_workspace_paths(&val) {
+                if !cwds.contains(&found) {
+                    cwds.push(found);
+                }
             }
             if session_id.is_none()
                 && let Some(id) = extract_pi_session_id(&val)
@@ -145,7 +144,7 @@ fn inspect_pi_file(path: &Path) -> Result<PiMeta, CollectorError> {
     }
 
     Ok(PiMeta {
-        cwd,
+        cwds,
         session_id,
         size_bytes,
         record_count,

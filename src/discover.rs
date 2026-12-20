@@ -166,11 +166,11 @@ pub fn discover_sessions(
             skipped_outside_roots += 1;
             continue;
         };
-        let Some(cwd) = meta.cwd else {
+        let Some(cwd) = meta.cwds.first().cloned() else {
             skipped_outside_roots += 1;
             continue;
         };
-        if !allow_roots.contains(&cwd) {
+        if !meta.cwds.iter().all(|p| allow_roots.contains(p)) {
             skipped_outside_roots += 1;
             continue;
         }
@@ -244,7 +244,7 @@ pub fn discover_sessions(
 struct SessionMeta {
     harness: Harness,
     session_id: Option<String>,
-    cwd: Option<PathBuf>,
+    cwds: Vec<PathBuf>,
     size_bytes: u64,
     record_count: usize,
 }
@@ -254,7 +254,7 @@ fn inspect_session_metadata(path: &Path, hint: Harness) -> Result<SessionMeta, C
     let file = File::open(path).map_err(|e| CollectorError::io(path, e))?;
     let reader = BufReader::new(file);
 
-    let mut cwd: Option<PathBuf> = None;
+    let mut cwds: Vec<PathBuf> = Vec::new();
     let mut session_id: Option<String> = None;
     let mut harness = hint;
     let mut record_count = 0usize;
@@ -266,15 +266,14 @@ fn inspect_session_metadata(path: &Path, hint: Harness) -> Result<SessionMeta, C
             continue;
         }
         record_count += 1;
-        // Only inspect the first 16 lines to extract `cwd`, `session_id`, and harness dialect.
-        if (cwd.is_none() || session_id.is_none())
-            && record_count <= 16
+        // Inspect the first 16 lines to collect all workspace paths, session_id, and harness dialect.
+        if record_count <= 16
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
         {
-            if cwd.is_none()
-                && let Some(found_cwd) = extract_cwd(&val)
-            {
-                cwd = Some(PathBuf::from(found_cwd));
+            for found_cwd in crate::redactor::extract_all_workspace_paths(&val) {
+                if !cwds.contains(&found_cwd) {
+                    cwds.push(found_cwd);
+                }
             }
             if session_id.is_none() {
                 session_id = val
@@ -293,7 +292,7 @@ fn inspect_session_metadata(path: &Path, hint: Harness) -> Result<SessionMeta, C
     Ok(SessionMeta {
         harness,
         session_id,
-        cwd,
+        cwds,
         size_bytes,
         record_count,
     })

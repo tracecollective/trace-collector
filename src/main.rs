@@ -137,6 +137,11 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                 fs::read_to_string(&source).map_err(|e| CollectorError::io(&source, e))?
             };
 
+            // Enforce `--allow-root` across every explicit workspace path BEFORE
+            // resolving/loading heavy neural model weights so out-of-root inputs
+            // fail closed immediately with exit 2 and zero side effects.
+            trace_collector::redactor::validate_jsonl_allow_roots(&raw_jsonl, &source, &roots)?;
+
             let resolved_model_dir = resolve_model_dir(model_dir.as_deref()).ok_or_else(|| {
                 CollectorError::Environment {
                     message: "egemma-pii-secrets model weights not found".to_owned(),

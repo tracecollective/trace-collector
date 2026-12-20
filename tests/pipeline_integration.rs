@@ -379,3 +379,174 @@ fn workspace_path_metadata_is_omitted_from_final_archive_atif_sidecar_and_review
         );
     }
 }
+
+#[test]
+fn mixed_workspace_record_fails_closed_unless_all_roots_approved() {
+    let dir = tempdir().expect("tempdir");
+    let root_a = dir.path().join("SynthRootAlpha");
+    let root_b = dir.path().join("SynthRootBeta");
+    fs::create_dir_all(&root_a).expect("mkdir root_a");
+    fs::create_dir_all(&root_b).expect("mkdir root_b");
+    let a_str = root_a.display().to_string();
+    let b_str = root_b.display().to_string();
+
+    let cases: [(&str, String); 4] = [
+        (
+            "cwd_b_workspace_roots_a",
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"s-mix-1\",\"cwd\":\"{b_str}\",\"workspace_roots\":[\"{a_str}\"],\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n"
+            ),
+        ),
+        (
+            "cwd_a_workspace_roots_b",
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"s-mix-2\",\"cwd\":\"{a_str}\",\"workspace_roots\":[\"{b_str}\"],\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n"
+            ),
+        ),
+        (
+            "workspace_roots_a_then_b",
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"s-mix-3\",\"workspace_roots\":[\"{a_str}\",\"{b_str}\"],\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n"
+            ),
+        ),
+        (
+            "workspace_roots_b_then_a",
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"s-mix-4\",\"workspace_roots\":[\"{b_str}\",\"{a_str}\"],\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n"
+            ),
+        ),
+    ];
+
+    let allow_a_only = AllowRoots::try_new(std::slice::from_ref(&root_a)).expect("allow A");
+    let allow_both = AllowRoots::try_new(&[root_a.clone(), root_b.clone()]).expect("allow A+B");
+    let bin = env!("CARGO_BIN_EXE_trace-collector");
+
+    for (name, raw) in &cases {
+        let trace_path = dir.path().join(format!("{name}.jsonl"));
+        fs::write(&trace_path, raw).expect("write trace");
+
+        // 1. Library-level redactor MUST fail closed with outside_allow_roots when only A is allowed.
+        let err = redact_jsonl(
+            raw,
+            &trace_path,
+            &allow_a_only,
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect_err("mixed workspace with only --allow-root A must fail closed");
+        assert!(
+            matches!(
+                err,
+                trace_collector::error::CollectorError::SafetyBlock {
+                    code: "outside_allow_roots",
+                    ..
+                }
+            ),
+            "case `{name}` expected outside_allow_roots, got {err:?}"
+        );
+        assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+
+        // 2. CLI `prepare --allow-root A` MUST exit 2 and materialize ZERO output files.
+        let out_blocked = dir.path().join(format!("out_blocked_{name}"));
+        let status = std::process::Command::new(bin)
+            .args([
+                "prepare",
+                "--source",
+                trace_path.to_str().expect("utf8"),
+                "--out",
+                out_blocked.to_str().expect("utf8"),
+                "--allow-root",
+                root_a.to_str().expect("utf8"),
+            ])
+            .output()
+            .expect("run cli prepare");
+        assert_eq!(
+            status.status.code(),
+            Some(2),
+            "case `{name}` CLI prepare must exit 2; stderr={}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let materialized = if out_blocked.exists() {
+            fs::read_dir(&out_blocked)
+                .expect("read out_blocked")
+                .count()
+        } else {
+            0
+        };
+        assert_eq!(
+            materialized, 0,
+            "case `{name}` must materialize ZERO output files when blocked"
+        );
+
+        // 3. With BOTH --allow-root A and --allow-root B approved, redaction succeeds
+        //    and omits EVERY workspace path so neither root's name survives.
+        let redacted = redact_jsonl(
+            raw,
+            &trace_path,
+            &allow_both,
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("mixed workspace with both A and B approved must succeed");
+        assert!(
+            redacted
+                .omissions
+                .get("workspace_path")
+                .copied()
+                .unwrap_or(0)
+                >= 2,
+            "case `{name}` must omit both workspace paths"
+        );
+        let joined = redacted
+            .records
+            .iter()
+            .map(|r| serde_json::to_string(r).expect("serialize record"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in [
+            "SynthRootAlpha",
+            "SynthRootBeta",
+            a_str.as_str(),
+            b_str.as_str(),
+        ] {
+            assert!(
+                !joined.contains(forbidden),
+                "case `{name}` leaked `{forbidden}` after approval"
+            );
+        }
+        assert!(joined.contains("[OMITTED:workspace_path]"));
+
+        // If Gitleaks is available, also verify full packaging into `.tc.tar.zst` has zero leaks.
+        if probe_gitleaks().available {
+            let out_ok = dir.path().join(format!("out_ok_{name}"));
+            let pkg = package_envelope_v1(
+                &redacted,
+                &out_ok,
+                PackageOptions {
+                    emit_atif: true,
+                    ..Default::default()
+                },
+            )
+            .expect("package approved mixed-root trace");
+            let file = File::open(&pkg.archive_path).expect("open archive");
+            let decoder = zstd::stream::read::Decoder::new(file).expect("zstd decoder");
+            let mut archive = tar::Archive::new(decoder);
+            for entry_res in archive.entries().expect("entries") {
+                let mut entry = entry_res.expect("entry");
+                let entry_name = entry.path().expect("path").to_string_lossy().into_owned();
+                let mut body = String::new();
+                entry.read_to_string(&mut body).expect("read entry");
+                for forbidden in ["SynthRootAlpha", "SynthRootBeta"] {
+                    assert!(
+                        !body.contains(forbidden),
+                        "case `{name}` leaked `{forbidden}` in archive member `{entry_name}`"
+                    );
+                }
+            }
+        }
+    }
+}

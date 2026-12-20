@@ -43,51 +43,19 @@ pub fn is_antigravity_record(val: &Value) -> bool {
 /// Extract all candidate workspace/`cwd` paths recorded on an Antigravity JSONL line.
 #[must_use]
 pub fn extract_antigravity_cwds(val: &Value) -> Vec<PathBuf> {
-    let mut cwds = Vec::new();
-    for key in [
-        "cwd",
-        "working_directory",
-        "workspace",
-        "workspace_dir",
-        "project_root",
-    ] {
-        if let Some(s) = val.get(key).and_then(Value::as_str)
-            && !s.trim().is_empty()
-        {
-            cwds.push(PathBuf::from(s.trim()));
-        }
-    }
-    for array_key in ["workspace_roots", "workspaces", "active_workspaces"] {
-        if let Some(arr) = val.get(array_key).and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str()
-                    && !s.trim().is_empty()
-                {
-                    cwds.push(PathBuf::from(s.trim()));
-                }
-            }
-        }
-    }
-    if let Some(meta) = val.get("metadata") {
-        for key in ["cwd", "working_directory", "workspace"] {
-            if let Some(s) = meta.get(key).and_then(Value::as_str)
-                && !s.trim().is_empty()
-            {
-                cwds.push(PathBuf::from(s.trim()));
-            }
-        }
-    }
-    cwds
+    crate::redactor::extract_all_workspace_paths(val)
 }
 
-/// Extract the first Antigravity `cwd` (preferring one inside `allow_roots` when supplied).
+/// Extract an Antigravity `cwd` fail-closed: when `allow_roots` is supplied and
+/// ANY recorded workspace path falls outside `allow_roots`, returns that
+/// disallowed path so callers fail closed instead of hiding a mixed workspace.
 #[must_use]
 pub fn extract_antigravity_cwd(val: &Value, allow_roots: Option<&AllowRoots>) -> Option<PathBuf> {
     let candidates = extract_antigravity_cwds(val);
     if let Some(roots) = allow_roots
-        && let Some(matched) = candidates.iter().find(|p| roots.contains(p))
+        && let Some(disallowed) = candidates.iter().find(|p| !roots.contains(p))
     {
-        return Some(matched.clone());
+        return Some(disallowed.clone());
     }
     candidates.into_iter().next()
 }
@@ -332,8 +300,7 @@ fn inspect_antigravity_file(
     let file = File::open(path).map_err(|e| CollectorError::io(path, e))?;
     let reader = BufReader::new(file);
 
-    let mut matched_cwd: Option<PathBuf> = None;
-    let mut fallback_cwd: Option<PathBuf> = None;
+    let mut all_cwds: Vec<PathBuf> = Vec::new();
     let mut session_id: Option<String> = None;
     let mut record_count = 0usize;
 
@@ -344,19 +311,12 @@ fn inspect_antigravity_file(
             continue;
         }
         record_count += 1;
-        if (matched_cwd.is_none() || session_id.is_none())
-            && record_count <= 32
+        if record_count <= 32
             && let Ok(val) = serde_json::from_str::<Value>(trimmed)
         {
-            if matched_cwd.is_none() {
-                for candidate in extract_antigravity_cwds(&val) {
-                    if allow_roots.contains(&candidate) {
-                        matched_cwd = Some(candidate);
-                        break;
-                    }
-                    if fallback_cwd.is_none() {
-                        fallback_cwd = Some(candidate);
-                    }
+            for candidate in extract_antigravity_cwds(&val) {
+                if !all_cwds.contains(&candidate) {
+                    all_cwds.push(candidate);
                 }
             }
             if session_id.is_none()
@@ -372,24 +332,25 @@ fn inspect_antigravity_file(
         session_id = infer_conversation_id_from_path(path);
     }
 
-    // Fall back to conversation_summaries.db workspace_uris when inline cwd is absent.
-    if matched_cwd.is_none()
-        && let Some(db) = summaries_db
+    // Include conversation_summaries.db workspace_uris and enforce allow_roots across ALL of them.
+    if let Some(db) = summaries_db
         && let Some(conv_id) = session_id.as_deref()
     {
         for candidate in db.lookup_workspace_paths(conv_id) {
-            if allow_roots.contains(&candidate) {
-                matched_cwd = Some(candidate);
-                break;
-            }
-            if fallback_cwd.is_none() {
-                fallback_cwd = Some(candidate);
+            if !all_cwds.contains(&candidate) {
+                all_cwds.push(candidate);
             }
         }
     }
 
+    let cwd = if !all_cwds.is_empty() && all_cwds.iter().all(|p| allow_roots.contains(p)) {
+        all_cwds.into_iter().next()
+    } else {
+        None
+    };
+
     Ok(AntigravityMeta {
-        cwd: matched_cwd.or(fallback_cwd),
+        cwd,
         session_id,
         size_bytes,
         record_count,
@@ -525,7 +486,7 @@ mod tests {
         .expect("insert outside");
         drop(conn);
 
-        let allow = AllowRoots::try_new(&[allowed_repo]).expect("allow roots");
+        let allow = AllowRoots::try_new(std::slice::from_ref(&allowed_repo)).expect("allow roots");
         let disc = discover_antigravity_sessions(&brain_dir, &allow).expect("discover");
         assert_eq!(disc.scanned, 2);
         assert_eq!(disc.sessions.len(), 1);
@@ -575,5 +536,81 @@ mod tests {
                 ..
             }
         ));
+
+        // Mixed workspace_uris [allowed, outside] in conversation_summaries.db MUST be
+        // excluded by discover AND fail closed on prepare when only `allowed_repo` is approved,
+        // and succeed when BOTH `allowed_repo` and `outside_repo` are approved.
+        let conv_mixed = "conv-mixed-003";
+        let mixed_dir = brain_dir
+            .join(conv_mixed)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&mixed_dir).expect("mkdir mixed logs");
+        let mixed_transcript = mixed_dir.join("transcript.jsonl");
+        fs::write(
+            &mixed_transcript,
+            "{\"role\":\"user\",\"content\":\"Cross-repo task\"}\n",
+        )
+        .expect("write mixed transcript");
+        let conn = Connection::open(&db_path).expect("reopen sqlite db");
+        conn.execute(
+            "INSERT INTO conversation_summaries (conversation_id, workspace_uris) VALUES (?1, ?2)",
+            [
+                conv_mixed,
+                &serde_json::json!([encoded_allowed, encoded_outside]).to_string(),
+            ],
+        )
+        .expect("insert mixed summary");
+        drop(conn);
+
+        let disc_only_a =
+            discover_antigravity_sessions(&brain_dir, &allow).expect("discover mixed only A");
+        assert!(
+            !disc_only_a
+                .sessions
+                .iter()
+                .any(|s| s.session_id.as_deref() == Some(conv_mixed)),
+            "mixed workspace_uris session must NOT be discovered when only A is allowed"
+        );
+        let raw_mixed = fs::read_to_string(&mixed_transcript).expect("read mixed");
+        let mixed_err = redact_jsonl(
+            &raw_mixed,
+            &mixed_transcript,
+            &allow,
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect_err("mixed workspace_uris session must fail closed when only A is allowed");
+        assert!(matches!(
+            mixed_err,
+            CollectorError::SafetyBlock {
+                code: "outside_allow_roots",
+                ..
+            }
+        ));
+
+        let allow_both = AllowRoots::try_new(&[allowed_repo, outside_repo]).expect("allow both");
+        let disc_both =
+            discover_antigravity_sessions(&brain_dir, &allow_both).expect("discover mixed both");
+        assert!(
+            disc_both
+                .sessions
+                .iter()
+                .any(|s| s.session_id.as_deref() == Some(conv_mixed)),
+            "mixed workspace_uris session should be discovered when both A and B are allowed"
+        );
+        let mixed_ok = redact_jsonl(
+            &raw_mixed,
+            &mixed_transcript,
+            &allow_both,
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("mixed workspace_uris session should prepare when both A and B are allowed");
+        assert_eq!(mixed_ok.records.len(), 1);
     }
 }

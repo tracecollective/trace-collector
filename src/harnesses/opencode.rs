@@ -110,34 +110,21 @@ fn row_to_map(
     Ok(map)
 }
 
-fn extract_directory_from_session_row(map: &Map<String, Value>) -> Option<PathBuf> {
-    for key in ["directory", "cwd", "working_directory", "workspace", "path"] {
-        if let Some(s) = map.get(key).and_then(Value::as_str)
-            && !s.trim().is_empty()
-        {
-            return Some(PathBuf::from(s.trim()));
+fn extract_directories_from_session_row(map: &Map<String, Value>) -> Vec<PathBuf> {
+    let mut cwds = crate::redactor::extract_all_workspace_paths(&Value::Object(map.clone()));
+    if let Some(s) = map.get("path").and_then(Value::as_str)
+        && !s.trim().is_empty()
+    {
+        let p = PathBuf::from(s.trim());
+        if !cwds.contains(&p) {
+            cwds.push(p);
         }
     }
-    None
+    cwds
 }
 
 fn extract_cwds_from_json_value(val: &Value) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for ptr in [
-        "/cwd",
-        "/directory",
-        "/working_directory",
-        "/workspace",
-        "/path/cwd",
-        "/path/root",
-    ] {
-        if let Some(s) = val.pointer(ptr).and_then(Value::as_str)
-            && !s.trim().is_empty()
-        {
-            out.push(PathBuf::from(s.trim()));
-        }
-    }
-    out
+    crate::redactor::extract_all_workspace_paths(val)
 }
 
 fn enforce_row_cwds(
@@ -264,11 +251,12 @@ fn discover_table_sessions(
         }
         result.scanned += 1;
 
-        let Some(cwd) = extract_directory_from_session_row(&map) else {
+        let cwds = extract_directories_from_session_row(&map);
+        let Some(cwd) = cwds.first().cloned() else {
             result.skipped_outside_roots += 1;
             continue;
         };
-        if !allow_roots.contains(&cwd) {
+        if !cwds.iter().all(|p| allow_roots.contains(p)) {
             result.skipped_outside_roots += 1;
             continue;
         }
@@ -373,7 +361,8 @@ pub fn extract_opencode_session_jsonl(
         }
     };
 
-    let Some(session_cwd) = extract_directory_from_session_row(&session_map) else {
+    let session_cwds = extract_directories_from_session_row(&session_map);
+    let Some(session_cwd) = session_cwds.first().cloned() else {
         return Err(CollectorError::SafetyBlock {
             code: "outside_allow_roots",
             message: format!(
@@ -383,18 +372,20 @@ pub fn extract_opencode_session_jsonl(
                 .to_owned(),
         });
     };
-    if !allow_roots.contains(&session_cwd) {
-        return Err(CollectorError::SafetyBlock {
-            code: "outside_allow_roots",
-            message: format!(
-                "OpenCode session `{sid}` directory '{}' is outside --allow-root",
-                session_cwd.display()
-            ),
-            hint: format!(
-                "pass --allow-root {} if you intentionally want to prepare this project's session",
-                session_cwd.display()
-            ),
-        });
+    for cwd in &session_cwds {
+        if !allow_roots.contains(cwd) {
+            return Err(CollectorError::SafetyBlock {
+                code: "outside_allow_roots",
+                message: format!(
+                    "OpenCode session `{sid}` directory '{}' is outside --allow-root",
+                    cwd.display()
+                ),
+                hint: format!(
+                    "pass --allow-root {} if you intentionally want to prepare this project's session",
+                    cwd.display()
+                ),
+            });
+        }
     }
 
     let mut lines: Vec<String> = Vec::new();

@@ -8,7 +8,7 @@
 //! - Handles `opaque_ciphertext = omit | retain` without ever corrupting retained ciphertext.
 
 use crate::detector::{PiiDetector, Span, SpanLabel, apply_spans, merge_spans};
-use crate::discover::{Harness, detect_harness_from_value, extract_cwd};
+use crate::discover::{Harness, detect_harness_from_value};
 use crate::error::CollectorError;
 use crate::provenance::AllowRoots;
 use crate::trace_rules;
@@ -104,20 +104,35 @@ struct LeafEntry {
     sensitive_key_label: Option<SpanLabel>,
 }
 
-/// Parse and structurally redact a synthetic Claude Code or Codex JSONL trace.
+struct ValidatedSource {
+    records: Vec<Value>,
+    harness: Harness,
+    session_cwd: Option<PathBuf>,
+}
+
+/// Parse a JSONL trace and enforce `--allow-root` across every explicit
+/// workspace/directory path on every record (and Antigravity
+/// `conversation_summaries.db` `workspace_uris` when present) without loading
+/// neural weights.
 ///
 /// # Errors
-/// - [`CollectorError::InvalidInput`] on empty or malformed JSONL.
-/// - [`CollectorError::SafetyBlock`] if the session's recorded `cwd` (or fallback
-///   source path) falls outside `allow_roots`.
-/// - [`CollectorError::Detector`] if the neural/rule detector fails.
-pub fn redact_jsonl(
+/// Returns [`CollectorError::InvalidInput`] on malformed/empty JSONL or
+/// [`CollectorError::SafetyBlock`] (`outside_allow_roots`) if any recorded
+/// workspace path (or the fallback source path) falls outside `allow_roots`.
+pub fn validate_jsonl_allow_roots(
     raw_jsonl: &str,
     source_path: &Path,
     allow_roots: &AllowRoots,
-    detector: &dyn PiiDetector,
-    opts: RedactOptions,
-) -> Result<RedactedTrace, CollectorError> {
+) -> Result<(), CollectorError> {
+    let _ = parse_and_validate_allow_roots(raw_jsonl, source_path, allow_roots)?;
+    Ok(())
+}
+
+fn parse_and_validate_allow_roots(
+    raw_jsonl: &str,
+    source_path: &Path,
+    allow_roots: &AllowRoots,
+) -> Result<ValidatedSource, CollectorError> {
     let mut records: Vec<Value> = Vec::new();
     let mut harness = Harness::Unknown;
     let mut session_cwd: Option<PathBuf> = None;
@@ -145,16 +160,13 @@ pub fn redact_jsonl(
         {
             antigravity_session_id = Some(id.to_owned());
         }
-        if let Some(cwd) =
-            crate::harnesses::antigravity::extract_antigravity_cwd(&val, Some(allow_roots))
-                .or_else(|| extract_cwd(&val).map(PathBuf::from))
-        {
-            // Enforce allow_roots on EVERY record's cwd (not just the first record).
+        for cwd in extract_all_workspace_paths(&val) {
+            // Enforce allow_roots on EVERY explicit workspace/directory path on EVERY record.
             if !allow_roots.contains(&cwd) {
                 return Err(CollectorError::SafetyBlock {
                     code: "outside_allow_roots",
                     message: format!(
-                        "record {} cwd '{}' is outside --allow-root",
+                        "record {} workspace path '{}' is outside --allow-root",
                         idx + 1,
                         cwd.display()
                     ),
@@ -177,17 +189,31 @@ pub fn redact_jsonl(
         harness = Harness::Antigravity;
     }
 
-    if session_cwd.is_none()
-        && (harness == Harness::Antigravity
-            || crate::harnesses::antigravity::is_antigravity_filename(source_path))
+    if harness == Harness::Antigravity
+        || crate::harnesses::antigravity::is_antigravity_filename(source_path)
     {
         let candidates = crate::harnesses::antigravity::resolve_antigravity_cwds_for_path(
             source_path,
             antigravity_session_id.as_deref(),
         );
-        if let Some(matched) = candidates.iter().find(|p| allow_roots.contains(p)) {
-            session_cwd = Some(matched.clone());
-        } else if let Some(first) = candidates.into_iter().next() {
+        for candidate in &candidates {
+            if !allow_roots.contains(candidate) {
+                return Err(CollectorError::SafetyBlock {
+                    code: "outside_allow_roots",
+                    message: format!(
+                        "session workspace path '{}' is outside --allow-root",
+                        candidate.display()
+                    ),
+                    hint: format!(
+                        "pass --allow-root {} if you intentionally want to prepare this project's trace",
+                        candidate.display()
+                    ),
+                });
+            }
+        }
+        if session_cwd.is_none()
+            && let Some(first) = candidates.into_iter().next()
+        {
             session_cwd = Some(first);
         }
     }
@@ -220,6 +246,33 @@ pub fn redact_jsonl(
             hint: "pass --allow-root <dir> covering the trace's project directory".to_owned(),
         });
     }
+
+    Ok(ValidatedSource {
+        records,
+        harness,
+        session_cwd,
+    })
+}
+
+/// Parse and structurally redact a synthetic Claude Code or Codex JSONL trace.
+///
+/// # Errors
+/// - [`CollectorError::InvalidInput`] on empty or malformed JSONL.
+/// - [`CollectorError::SafetyBlock`] if the session's recorded `cwd` (or fallback
+///   source path) falls outside `allow_roots`.
+/// - [`CollectorError::Detector`] if the neural/rule detector fails.
+pub fn redact_jsonl(
+    raw_jsonl: &str,
+    source_path: &Path,
+    allow_roots: &AllowRoots,
+    detector: &dyn PiiDetector,
+    opts: RedactOptions,
+) -> Result<RedactedTrace, CollectorError> {
+    let ValidatedSource {
+        mut records,
+        harness,
+        session_cwd,
+    } = parse_and_validate_allow_roots(raw_jsonl, source_path, allow_roots)?;
 
     let mut omissions: BTreeMap<String, usize> = BTreeMap::new();
     let mut per_record_modifications: Vec<BTreeMap<String, FieldModification>> =
@@ -779,6 +832,55 @@ fn is_opaque_ciphertext_field(key_name: Option<&str>, pointer: &str) -> bool {
         return lower.contains("thinking") || lower.contains("reasoning");
     }
     false
+}
+
+/// Extract every explicit workspace/directory path present anywhere on a JSON
+/// record across all scalar and array metadata keys that
+/// [`is_workspace_path_field`] omits during redaction.
+///
+/// Enforcing `--allow-root` on EVERY returned path guarantees a mixed-workspace
+/// record (e.g., `{"cwd": "B", "workspace_roots": ["A"]}` or
+/// `{"workspace_roots": ["A", "B"]}`) cannot slip past `--allow-root A`.
+#[must_use]
+pub fn extract_all_workspace_paths(val: &Value) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect_workspace_paths_rec(val, None, "", &mut out);
+    out
+}
+
+fn collect_workspace_paths_rec(
+    val: &Value,
+    key_name: Option<&str>,
+    pointer: &str,
+    out: &mut Vec<PathBuf>,
+) {
+    match val {
+        Value::String(s) => {
+            if is_workspace_path_field(key_name, pointer) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    let path = PathBuf::from(trimmed);
+                    if !out.contains(&path) {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for (i, item) in arr.iter().enumerate() {
+                let child_ptr = format!("{pointer}/{i}");
+                collect_workspace_paths_rec(item, None, &child_ptr, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let escaped = k.replace('~', "~0").replace('/', "~1");
+                let child_ptr = format!("{pointer}/{escaped}");
+                collect_workspace_paths_rec(v, Some(k.as_str()), &child_ptr, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Return `true` if this string field carries identifying host/project/worktree
