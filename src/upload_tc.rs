@@ -3,13 +3,13 @@
 //! Supports:
 //! - **Tier 1 (`<= 8 MiB` compressed):** Direct streaming `POST /v1/submissions/envelope`
 //!   (`multipart/related` metadata + `application/zstd` payload).
-//! - **Tier 2a (`> 8 MiB .. <= 100 MiB`):** `POST /v1/submissions/uploads` → presigned
+//! - **Tier 2a (`> 8 MiB .. <= tier2a_max_bytes`):** `POST /v1/submissions/uploads` → presigned
 //!   single-part `PUT` (`Content-Length` + `x-amz-checksum-sha256`) → `complete`.
-//! - **Tier 2b (`> 100 MiB .. <= 512 MiB`):** `16 MiB` multipart `UploadPart` signing
-//!   `Content-Length` + `x-amz-content-sha256` (strictly omitting `x-amz-checksum-sha256`
-//!   to avoid Cloudflare R2's `501 NotImplemented`), bounded concurrency (`<= 3` parts),
-//!   local `0600` resume state (ETags only; never bearer tokens or presigned URLs), and
-//!   `abort` on unrecoverable failure.
+//! - **Tier 2b (`> tier2a_max_bytes`, when advertised by `/v1/capabilities`):** `16 MiB` multipart
+//!   `UploadPart` signing `Content-Length` + `x-amz-content-sha256` (strictly omitting
+//!   `x-amz-checksum-sha256` to avoid Cloudflare R2's `501 NotImplemented`), bounded concurrency
+//!   (`<= 3` parts), local `0600` resume state (ETags only; never bearer tokens or presigned URLs),
+//!   and `abort` on unrecoverable failure.
 
 use crate::envelope::{VerifiedEnvelope, sha256_hex};
 use crate::error::CollectorError;
@@ -34,10 +34,12 @@ use tokio::task::JoinSet;
 pub const TIER1_MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Tier 2a single-part presigned PUT threshold (`100 MiB`) per `TC-SPEC-002 §2.1`.
 pub const TIER2A_MAX_BYTES: u64 = 100 * 1024 * 1024;
-/// Hard compressed archive cap (`512 MiB`) per `TC-SPEC-002 §2.3`.
-pub const MAX_COMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
-/// Hard uncompressed cap (`2 GiB`) per `TC-SPEC-002 §2.3`.
-pub const MAX_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default safe compressed archive cap (`64 MiB`) when `/v1/capabilities` is not fetched
+/// or does not advertise a higher limit.
+pub const MAX_COMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+/// Default safe uncompressed cap (`256 MiB`) when `/v1/capabilities` is not fetched
+/// or does not advertise a higher limit.
+pub const MAX_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 /// Default Tier 2b multipart part size (`16 MiB`) per `TC-SPEC-002 §2.1`.
 pub const MULTIPART_PART_SIZE: u64 = 16 * 1024 * 1024;
 /// Maximum concurrent R2 `UploadPart` requests in flight (`TC-SPEC-002 §2.3 B.3`).
@@ -96,6 +98,53 @@ impl Default for TcConsent {
     }
 }
 
+/// Advertised upload size limits parsed from `GET /v1/capabilities`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcCapabilitiesLimits {
+    #[serde(default)]
+    pub max_compressed_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_uncompressed_bytes: Option<u64>,
+    #[serde(default)]
+    pub tier1_max_bytes: Option<u64>,
+    #[serde(default)]
+    pub tier2a_max_bytes: Option<u64>,
+    #[serde(default)]
+    pub multipart_part_size: Option<u64>,
+}
+
+/// Parse advertised size limits from a `/v1/capabilities` JSON response body
+/// (supporting either nested `limits` / `upload_limits` objects or top-level keys).
+#[must_use]
+pub fn parse_tc_capabilities(body: &[u8]) -> Option<TcCapabilitiesLimits> {
+    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let scope = val
+        .get("limits")
+        .or_else(|| val.get("upload_limits"))
+        .unwrap_or(&val);
+    let pick_u64 = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|k| scope.get(*k).and_then(serde_json::Value::as_u64))
+            .filter(|&v| v > 0)
+    };
+    let limits = TcCapabilitiesLimits {
+        max_compressed_bytes: pick_u64(&[
+            "max_compressed_bytes",
+            "max_archive_bytes",
+            "max_upload_bytes",
+        ]),
+        max_uncompressed_bytes: pick_u64(&["max_uncompressed_bytes", "max_expanded_bytes"]),
+        tier1_max_bytes: pick_u64(&["tier1_max_bytes", "direct_upload_max_bytes"]),
+        tier2a_max_bytes: pick_u64(&["tier2a_max_bytes", "single_part_max_bytes"]),
+        multipart_part_size: pick_u64(&["multipart_part_size", "part_size_bytes"]),
+    };
+    if limits == TcCapabilitiesLimits::default() {
+        None
+    } else {
+        Some(limits)
+    }
+}
+
 /// Configuration thresholds and retry settings for [`upload_to_tc`].
 #[derive(Debug, Clone)]
 pub struct TcUploadConfig {
@@ -111,6 +160,9 @@ pub struct TcUploadConfig {
     pub failure_policy: UploadFailurePolicy,
     pub workspace_dir: PathBuf,
     pub consent: TcConsent,
+    /// When `true`, `upload_to_tc` queries `GET /v1/capabilities` before planning
+    /// so client size caps and multipart thresholds match server-advertised limits.
+    pub fetch_capabilities: bool,
 }
 
 impl TcUploadConfig {
@@ -131,6 +183,36 @@ impl TcUploadConfig {
             failure_policy: UploadFailurePolicy::KeepResumeState,
             workspace_dir: workspace_dir.into(),
             consent: TcConsent::default(),
+            fetch_capabilities: false,
+        }
+    }
+
+    /// Apply server-advertised limits from `/v1/capabilities` to this configuration.
+    pub fn apply_server_capabilities(&mut self, caps: &TcCapabilitiesLimits) {
+        if let Some(v) = caps.max_compressed_bytes
+            && v > 0
+        {
+            self.max_compressed_bytes = v;
+        }
+        if let Some(v) = caps.max_uncompressed_bytes
+            && v > 0
+        {
+            self.max_uncompressed_bytes = v;
+        }
+        if let Some(v) = caps.tier1_max_bytes
+            && v > 0
+        {
+            self.tier1_max_bytes = v;
+        }
+        if let Some(v) = caps.tier2a_max_bytes
+            && v > 0
+        {
+            self.tier2a_max_bytes = v;
+        }
+        if let Some(v) = caps.multipart_part_size
+            && v > 0
+        {
+            self.multipart_part_size = v;
         }
     }
 }
@@ -297,7 +379,7 @@ pub fn plan_tc_upload(
     if envelope.compressed_bytes > config.max_compressed_bytes {
         return Err(CollectorError::InvalidInput {
             message: format!(
-                "compressed archive ({} bytes) exceeds 512 MiB cap ({} bytes)",
+                "compressed archive ({} bytes) exceeds Trace Collective limit ({} bytes)",
                 envelope.compressed_bytes, config.max_compressed_bytes
             ),
             hint: "split or trim the session before preparing an envelope".to_owned(),
@@ -306,7 +388,7 @@ pub fn plan_tc_upload(
     if envelope.uncompressed_bytes > config.max_uncompressed_bytes {
         return Err(CollectorError::InvalidInput {
             message: format!(
-                "uncompressed envelope ({} bytes) exceeds 2 GiB cap ({} bytes)",
+                "uncompressed envelope ({} bytes) exceeds Trace Collective limit ({} bytes)",
                 envelope.uncompressed_bytes, config.max_uncompressed_bytes
             ),
             hint: "split or trim the session before preparing an envelope".to_owned(),
@@ -388,7 +470,27 @@ pub async fn upload_to_tc(
             hint: "pass --allow-tc-upload to confirm upload consent".to_owned(),
         });
     }
-    let plan = plan_tc_upload(envelope, config)?;
+    let mut effective_config = config.clone();
+    if effective_config.fetch_capabilities {
+        let caps_url = format!(
+            "{}/v1/capabilities",
+            effective_config.server_origin.trim_end_matches('/')
+        );
+        if let Ok(resp) = transport
+            .send(HttpRequest {
+                method: HttpMethod::Get,
+                url: caps_url,
+                headers: BTreeMap::new(),
+                body: HttpBody::Empty,
+            })
+            .await
+            && (200..300).contains(&resp.status)
+            && let Some(caps) = parse_tc_capabilities(&resp.body)
+        {
+            effective_config.apply_server_capabilities(&caps);
+        }
+    }
+    let plan = plan_tc_upload(envelope, &effective_config)?;
     match plan.tier {
         UploadTier::Tier1Direct => {
             upload_tier1_direct(
@@ -396,7 +498,7 @@ pub async fn upload_to_tc(
                 &plan,
                 bearer_token,
                 client_pipeline_manifest,
-                config,
+                &effective_config,
                 transport,
             )
             .await
@@ -407,7 +509,7 @@ pub async fn upload_to_tc(
                 &plan,
                 bearer_token,
                 client_pipeline_manifest,
-                config,
+                &effective_config,
                 transport,
             )
             .await
@@ -418,7 +520,7 @@ pub async fn upload_to_tc(
                 &plan,
                 bearer_token,
                 client_pipeline_manifest,
-                config,
+                &effective_config,
                 transport,
             )
             .await
@@ -1115,4 +1217,140 @@ fn current_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ExitCode;
+    use crate::gitleaks::GitleaksScanReport;
+    use crate::trufflehog::{TrufflehogScanReport, TrufflehogScanStatus};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn dummy_envelope(compressed_bytes: u64, uncompressed_bytes: u64) -> VerifiedEnvelope {
+        VerifiedEnvelope {
+            archive_path: PathBuf::from("/tmp/dummy.tc.tar.zst"),
+            envelope_id: "env-cap-test".to_owned(),
+            primary_harness: "codex".to_owned(),
+            envelope_canonical_sha256: "a".repeat(64),
+            compressed_sha256: "b".repeat(64),
+            compressed_bytes,
+            uncompressed_bytes,
+            has_ignored_file_omission: false,
+            members: Vec::new(),
+            gitleaks: GitleaksScanReport {
+                binary_path: PathBuf::from("gitleaks"),
+                version: "8.30.1".to_owned(),
+                scanned_dir: PathBuf::from("/tmp"),
+                finding_count: 0,
+                rule_ids: Vec::new(),
+            },
+            trufflehog: TrufflehogScanReport {
+                profile: crate::trufflehog::CredentialProfile::Core,
+                status: TrufflehogScanStatus::Skipped,
+                policy: "core".to_owned(),
+                pinned_version: "3.99.9".to_owned(),
+                binary_path: None,
+                version: None,
+                scanned_files: 0,
+                finding_count: 0,
+                detector_names: Vec::new(),
+                detail: "core".to_owned(),
+            },
+        }
+    }
+
+    #[derive(Debug)]
+    struct CapsMockTransport {
+        caps_body: Vec<u8>,
+        upload_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl HttpTransport for CapsMockTransport {
+        async fn send(&self, req: HttpRequest) -> Result<HttpResponse, CollectorError> {
+            if req.method == HttpMethod::Get && req.url.ends_with("/v1/capabilities") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: self.caps_body.clone(),
+                });
+            }
+            self.upload_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpResponse {
+                status: 500,
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn tc_default_caps_and_advertised_capabilities_enforce_exact_boundaries() {
+        let cfg = TcUploadConfig::new("https://tc.example.test", "/tmp/ws");
+        assert_eq!(cfg.max_compressed_bytes, 64 * 1024 * 1024);
+        assert_eq!(cfg.max_uncompressed_bytes, 256 * 1024 * 1024);
+
+        // 1. Default caps: exact at-limit passes; +1 byte fails closed.
+        let at_limit = dummy_envelope(64 * 1024 * 1024, 256 * 1024 * 1024);
+        let plan = plan_tc_upload(&at_limit, &cfg).expect("at-limit passes");
+        assert_eq!(plan.tier, UploadTier::Tier2aSinglePart);
+
+        let over_comp = dummy_envelope(64 * 1024 * 1024 + 1, 256 * 1024 * 1024);
+        assert_eq!(
+            plan_tc_upload(&over_comp, &cfg)
+                .expect_err("over compressed cap must fail")
+                .exit_code(),
+            ExitCode::InvalidInput
+        );
+
+        let over_uncomp = dummy_envelope(1024, 256 * 1024 * 1024 + 1);
+        assert_eq!(
+            plan_tc_upload(&over_uncomp, &cfg)
+                .expect_err("over uncompressed cap must fail")
+                .exit_code(),
+            ExitCode::InvalidInput
+        );
+
+        // 2. Server advertising higher caps dynamically enables Tier 2b multipart above tier2a_max_bytes.
+        let higher_caps = parse_tc_capabilities(
+            br#"{"limits":{"max_compressed_bytes":209715200,"max_uncompressed_bytes":1073741824,"tier2a_max_bytes":104857600}}"#,
+        )
+        .expect("parse higher caps");
+        let mut higher_cfg = cfg.clone();
+        higher_cfg.apply_server_capabilities(&higher_caps);
+        let big_env = dummy_envelope(120 * 1024 * 1024, 300 * 1024 * 1024);
+        let big_plan = plan_tc_upload(&big_env, &higher_cfg).expect("higher cap enables multipart");
+        assert_eq!(big_plan.tier, UploadTier::Tier2bMultipart);
+        assert!(big_plan.total_parts > 1);
+    }
+
+    #[test]
+    fn tc_live_upload_fetches_capabilities_and_fails_closed_before_uploading() {
+        let upload_calls = Arc::new(AtomicUsize::new(0));
+        let transport: Arc<dyn HttpTransport> = Arc::new(CapsMockTransport {
+            caps_body:
+                br#"{"limits":{"max_compressed_bytes":1048576,"max_uncompressed_bytes":4194304}}"#
+                    .to_vec(),
+            upload_calls: Arc::clone(&upload_calls),
+        });
+        let mut cfg = TcUploadConfig::new("https://tc.example.test", "/tmp/ws");
+        cfg.fetch_capabilities = true;
+        let over_advertised = dummy_envelope(1048576 + 1, 2_000_000);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let err = rt
+            .block_on(upload_to_tc(&over_advertised, "tok", None, &cfg, transport))
+            .expect_err("over advertised /v1/capabilities limit must fail before upload");
+        assert_eq!(err.exit_code(), ExitCode::InvalidInput);
+        assert_eq!(
+            upload_calls.load(Ordering::SeqCst),
+            0,
+            "zero upload requests may be issued when over advertised capabilities limit"
+        );
+    }
 }

@@ -317,8 +317,10 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                     }
                     None => None,
                 };
+                let mut tc_cfg = TcUploadConfig::new(tc_server, &workspace);
+                tc_cfg.fetch_capabilities = mode == SubmitMode::Live;
                 Some(TcSubmitTarget {
-                    config: TcUploadConfig::new(tc_server, &workspace),
+                    config: tc_cfg,
                     allow_tc_upload,
                     bearer_token,
                     client_pipeline_manifest: manifest,
