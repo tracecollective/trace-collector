@@ -69,5 +69,6 @@ jobs:
           tar -czf "${STAGE_DIR}/trace-collector-ci.tar.gz" -C "${STAGE_DIR}" trace-collector LICENSE README.md
           tar -xzf "${STAGE_DIR}/trace-collector-ci.tar.gz" -C "${EXTRACT_DIR}"
           TC_MODEL_DIR="${HOME}/.cache/trace-collective/egemma-pii-secrets" \
+          TC_EXPECTED_MODEL_REVISION="sha256:5f7544ebf313518d4ac17b3a53c26ce680cd1fce8a5882dc7c03d66a9a2740a9" \
             ./scripts/smoke-packaged-binary.sh --strict "${EXTRACT_DIR}/trace-collector"
           rm -rf "${STAGE_DIR}" "${EXTRACT_DIR}"

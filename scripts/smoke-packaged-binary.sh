@@ -101,17 +101,21 @@ ARCHIVE_PATH="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["arch
 ATIF_PATH="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["atif_path"])' "${PREP_JSON}")"
 MANIFEST_PATH="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["pipeline_manifest_path"])' "${PREP_JSON}")"
 
-# Verify receipt reports eg2cpu + verified sha256 digest (not gemma-onnx)
-python3 - "${MANIFEST_PATH}" "${ARCHIVE_PATH}" <<'PY'
+# Verify receipt reports eg2cpu + verified sha256 digest (and exact digest when TC_EXPECTED_MODEL_REVISION is set)
+python3 - "${MANIFEST_PATH}" "${ARCHIVE_PATH}" "${TC_EXPECTED_MODEL_REVISION:-}" <<'PY'
 import json, pathlib, subprocess, sys
 m = json.loads(pathlib.Path(sys.argv[1]).read_text())
+expected_rev = sys.argv[3]
 assert m["profile"]["semantic_stage"] == "eg2cpu", m["profile"]
 eg2 = [s for s in m["stages"] if s["component"]["id"] == "eg2cpu"][0]
-assert eg2["component"]["model_revision"].startswith("sha256:"), eg2
+actual_rev = eg2["component"]["model_revision"]
+assert actual_rev.startswith("sha256:"), eg2
+if expected_rev:
+    assert actual_rev == expected_rev, f"model_revision mismatch: got {actual_rev}, expected {expected_rev}"
 raw = subprocess.check_output(["tar", "--zstd", "-xOf", sys.argv[2], "data/m001-primary.jsonl"], text=True)
 for forbidden in ("marcus@example.org", "Holloway", "78701", "smoke-sess-1"):
     assert forbidden not in raw, f"leaked fragment {forbidden!r} in final archive!"
-print("[smoke] receipt evidence & final archive bytes PASS")
+print(f"[smoke] receipt evidence ({actual_rev[:20]}...) & final archive bytes PASS")
 PY
 
 # Quickstart `review ./prepared` MUST succeed (exit 0)

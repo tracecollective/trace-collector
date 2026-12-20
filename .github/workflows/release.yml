@@ -93,6 +93,7 @@ jobs:
           EXTRACT_DIR="$(mktemp -d)"
           tar -xzf "${ARCHIVE}" -C "${EXTRACT_DIR}"
           TC_MODEL_DIR="${MODEL_CACHE_DIR}" \
+          TC_EXPECTED_MODEL_REVISION="sha256:5f7544ebf313518d4ac17b3a53c26ce680cd1fce8a5882dc7c03d66a9a2740a9" \
             ./scripts/smoke-packaged-binary.sh --strict "${EXTRACT_DIR}/trace-collector"
           rm -rf "${EXTRACT_DIR}"
 
