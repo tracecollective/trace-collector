@@ -87,18 +87,7 @@ jobs:
             | tar -xz -C /usr/local/bin gitleaks
           python3 -m pip install --quiet 'atif[pydantic]==2.0.0' 'huggingface_hub>=0.25'
           MODEL_CACHE_DIR="${HOME}/.cache/trace-collective/egemma-pii-secrets"
-          if [[ "${{ steps.model-cache.outputs.cache-hit }}" != "true" ]]; then
-            python3 - "${MODEL_CACHE_DIR}" <<'PY'
-import sys
-from huggingface_hub import snapshot_download
-snapshot_download(
-    repo_id="nekomimi-llc/egemma-pii-secrets",
-    revision="98eba7d519b1e639d6fb4ebbe83355d6f01a6502",
-    local_dir=sys.argv[1],
-    allow_patterns=["head.safetensors", "encoder/config.json", "encoder/model.safetensors", "tokenizer/tokenizer.json"],
-)
-PY
-          fi
+          python3 ./scripts/provision-egemma-model.py "${MODEL_CACHE_DIR}"
           TAG="${{ steps.tag.outputs.tag }}"
           ARCHIVE="dist/trace-collector-${TAG}-${{ matrix.target }}.tar.gz"
           EXTRACT_DIR="$(mktemp -d)"

@@ -58,21 +58,16 @@ jobs:
       - name: Provision offline egemma-pii-secrets weights & ATIF 2.0.0 SDK
         run: |
           python3 -m pip install --quiet 'atif[pydantic]==2.0.0' 'huggingface_hub>=0.25'
-          if [[ "${{ steps.model-cache.outputs.cache-hit }}" != "true" ]]; then
-            python3 - "${HOME}/.cache/trace-collective/egemma-pii-secrets" <<'PY'
-import sys
-from huggingface_hub import snapshot_download
-snapshot_download(
-    repo_id="nekomimi-llc/egemma-pii-secrets",
-    revision="98eba7d519b1e639d6fb4ebbe83355d6f01a6502",
-    local_dir=sys.argv[1],
-    allow_patterns=["head.safetensors", "encoder/config.json", "encoder/model.safetensors", "tokenizer/tokenizer.json"],
-)
-PY
-          fi
+          python3 ./scripts/provision-egemma-model.py "${HOME}/.cache/trace-collective/egemma-pii-secrets"
 
-      - name: Build release binary & run mandatory --strict packaged-binary smoke gate
+      - name: Build, package & run mandatory --strict packaged-binary smoke gate
         run: |
           cargo build --release --locked --bin trace-collector
+          STAGE_DIR="$(mktemp -d)"
+          EXTRACT_DIR="$(mktemp -d)"
+          cp target/release/trace-collector LICENSE README.md "${STAGE_DIR}/"
+          tar -czf "${STAGE_DIR}/trace-collector-ci.tar.gz" -C "${STAGE_DIR}" trace-collector LICENSE README.md
+          tar -xzf "${STAGE_DIR}/trace-collector-ci.tar.gz" -C "${EXTRACT_DIR}"
           TC_MODEL_DIR="${HOME}/.cache/trace-collective/egemma-pii-secrets" \
-            ./scripts/smoke-packaged-binary.sh --strict target/release/trace-collector
+            ./scripts/smoke-packaged-binary.sh --strict "${EXTRACT_DIR}/trace-collector"
+          rm -rf "${STAGE_DIR}" "${EXTRACT_DIR}"
