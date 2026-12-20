@@ -9,7 +9,15 @@
 #    - Final `.tc.tar.zst` byte inspection (zero leaked synthetic email/secret/surname/ZIP fragments)
 set -euo pipefail
 
-BIN="${1:-target/release/trace-collector}"
+STRICT=0
+BIN=""
+for arg in "$@"; do
+  case "${arg}" in
+    --strict) STRICT=1 ;;
+    *) BIN="${arg}" ;;
+  esac
+done
+BIN="${BIN:-target/release/trace-collector}"
 if [[ ! -x "${BIN}" ]]; then
   echo "error: binary not found or not executable: ${BIN}" >&2
   exit 1
@@ -54,8 +62,12 @@ MODEL_DIR="${TC_MODEL_DIR:-${TRACE_COLLECTOR_MODEL_DIR:-}}"
 if [[ -z "${MODEL_DIR}" ]]; then
   MODEL_DIR="$(python3 -c 'import json,subprocess,sys; p=subprocess.run([sys.argv[1],"doctor","--json"],capture_output=True,text=True); d=json.loads(p.stdout); print(d.get("model",{}).get("model_dir") or "")' "${BIN}" 2>/dev/null || true)"
 fi
-if [[ -z "${MODEL_DIR}" || ! -f "${MODEL_DIR}/model.safetensors" ]]; then
-  echo "[smoke] model weights not present; skipping neural prepare + ATIF SDK check."
+if [[ -z "${MODEL_DIR}" || ( ! -f "${MODEL_DIR}/model.safetensors" && ! -f "${MODEL_DIR}/encoder/model.safetensors" ) ]]; then
+  if [[ "${STRICT}" -eq 1 ]]; then
+    echo "error: --strict requires offline egemma-pii-secrets model weights (set TC_MODEL_DIR or install under ~/.cache/trace-collective/egemma-pii-secrets)" >&2
+    exit 1
+  fi
+  echo "[smoke] model weights not present; skipping neural prepare + ATIF SDK check (pass --strict to fail closed)."
   exit 0
 fi
 
@@ -124,7 +136,7 @@ if [[ "${HELD_RC}" -ne 2 ]]; then
 fi
 echo "[smoke] held archive blocked on submit --dry-run (exit 2) PASS"
 
-# 3c. Validate ATIF v2.0.0 output with official `atif[pydantic]==2.0.0` SDK if uv/python atif is available
+# 3c. Validate ATIF v2.0.0 output with official `atif[pydantic]==2.0.0` SDK
 if command -v uv >/dev/null 2>&1; then
   uv run --with 'atif[pydantic]==2.0.0' python3 - "${ATIF_PATH}" <<'PY'
 import pathlib, sys, atif
@@ -136,6 +148,21 @@ loaded = atif.load_trajectories(p)
 assert len(loaded.trajectories) >= 1
 print(f"[smoke] official ATIF {atif.__version__} SDK validation PASS (0 errors, {len(findings)} total findings)")
 PY
+elif python3 -c 'import atif' 2>/dev/null; then
+  python3 - "${ATIF_PATH}" <<'PY'
+import pathlib, sys, atif
+p = pathlib.Path(sys.argv[1])
+findings = atif.validate_bytes(p.read_bytes())
+errors = [f for f in findings if f.severity.value.upper() == "ERROR"]
+assert not errors, f"ATIF v2.0.0 validation errors: {[(f.rule_id, f.message) for f in errors]}"
+loaded = atif.load_trajectories(p)
+assert len(loaded.trajectories) >= 1
+print(f"[smoke] official ATIF {atif.__version__} SDK validation PASS (0 errors, {len(findings)} total findings)")
+PY
 else
-  echo "[smoke] uv not installed; skipping official ATIF Python SDK check."
+  if [[ "${STRICT}" -eq 1 ]]; then
+    echo "error: --strict requires uv or Python with atif[pydantic]==2.0.0 installed" >&2
+    exit 1
+  fi
+  echo "[smoke] uv/atif not installed; skipping official ATIF Python SDK check (pass --strict to fail closed)."
 fi

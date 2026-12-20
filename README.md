@@ -70,13 +70,13 @@ hf download nekomimi-llc/egemma-pii-secrets \
 
 Run `trace-collector doctor --json` to verify both `gitleaks` and the offline model weights are ready.
 
-## What Works 100% Today
+## Current Capabilities
 
 - **Folder-scoped discovery & provenance:** Strictly enforces `--allow-root` and `.gitignore`/`.tcignore` (best-effort provenance via `ignore`) across Claude Code, Codex, Pi, Hermes SQLite, Antigravity, and OpenCode SQLite sessions.
-- **Offline CPU redaction (`eg2cpu` INT8-G64):** Native in-process `nekomimi-llc/egemma-pii-secrets` inference with memory-mapped `FastTokenizer` (`tokenizer.eg2tok`) + linear-time deterministic rules (including recursive Base64 inner scanning, nested JSON-in-string redaction, per-session ID pseudonymization, and repeated-string deduplication).
+- **Offline CPU redaction (`eg2cpu` INT8-G64):** Native in-process `nekomimi-llc/egemma-pii-secrets` inference (supports both flat and upstream `hf download` `encoder/`+`tokenizer/` directory layouts) with optional memory-mapped `FastTokenizer` (`tokenizer.eg2tok`) + linear-time deterministic rules (including recursive Base64 inner scanning, nested JSON-in-string redaction, per-session ID pseudonymization, and repeated-string deduplication).
 - **Mandatory fail-closed Gitleaks (+ optional `standard` TruffleHog):** Scans final uncompressed outbound bytes (`data/*`, `envelope.json`, `manifest-sha256.txt`, `.atif.jsonl`) with `--ignore-gitleaks-allow`, scrubbed `GITLEAKS_CONFIG*` env vars, and strict JSON report validation. Failed or blocked runs delete all temporary artifacts.
-- **Archive-bound review holds & rejections:** Ignored-file holds and workspace rejections bind to the exact `.tc.tar.zst` SHA-256 revision and fail closed on both `submit` and `submit --dry-run` until explicitly approved (`workspace approve --archive-sha256 <sha>`). Mandatory Gitleaks holds can never be overridden.
-- **Native-primary `envelope-v1` + official ATIF v2.0.0 export:** Emits deterministic BagIt-inspired `.tc.tar.zst` (`zstd -3 --long=27`) and optional ATIF v2.0.0 `.atif.jsonl` validated against `atif[pydantic]==2.0.0`.
+- **Archive-bound review holds & rejections:** Ignored-file holds and per-user rejections bind to the exact `.tc.tar.zst` SHA-256 revision and fail closed on both `submit` and `submit --dry-run` across workspaces until explicitly approved (`workspace approve --archive-sha256 <sha>`). Mandatory Gitleaks holds can never be overridden.
+- **Native-primary `envelope-v1` + lossy ATIF v2.0.0 derivative export:** Emits deterministic BagIt-inspired `.tc.tar.zst` (`zstd -3 --long=27`) and optional ATIF v2.0.0 `.atif.jsonl` derivative validated against `atif[pydantic]==2.0.0` (native preservation remains primary; ATIF export is a disclosed lossy derivative).
 - **Direct Hugging Face Datasets sharing (`--target hf`):** Upload cleared non-LFS traces to Hugging Face Datasets (`hf://datasets/<owner>/<repo>`), `private` by default with explicit consent flags and zero private receipt leakage. (`hf://buckets/...` currently supports `--dry-run` planning only; live Xet `/batch` bucket uploads are not yet supported.)
 - **Incremental workspace & masked review TUI:** `workspace list|grep|reject` (searches prepared bytes only) and recall-first, masked-by-default `ratatui` `review` TUI.
 - **Hosted Trace Collective archive (coming soon):** `--target tc` / `--target both` is feature-flagged behind `--experimental-tc-server` (or `TC_ENABLE_HOSTED_TARGET=1`) for local/staging server testing.

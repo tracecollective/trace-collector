@@ -51,4 +51,9 @@ jobs:
       - name: Build release binary & run packaged-binary smoke gate
         run: |
           cargo build --release --locked --bin trace-collector
-          ./scripts/smoke-packaged-binary.sh target/release/trace-collector
+          python3 -m pip install --quiet 'atif[pydantic]==2.0.0'
+          if [[ -n "${TC_MODEL_DIR:-}" && ( -f "${TC_MODEL_DIR}/model.safetensors" || -f "${TC_MODEL_DIR}/encoder/model.safetensors" ) ]]; then
+            ./scripts/smoke-packaged-binary.sh --strict target/release/trace-collector
+          else
+            ./scripts/smoke-packaged-binary.sh target/release/trace-collector
+          fi

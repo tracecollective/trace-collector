@@ -711,6 +711,16 @@ pub async fn upload_to_hf(
     hf_token: &str,
     transport: Arc<dyn HttpTransport>,
 ) -> Result<HfDeliveryReceipt, CollectorError> {
+    // Reject unsupported live HF Bucket uploads BEFORE any credential check or HTTP request!
+    if config.target.surface == HfSurface::Bucket {
+        return Err(CollectorError::InvalidInput {
+            message: format!(
+                "live Hugging Face Storage Bucket upload (`hf://buckets/{}/{}`) is not yet supported (official HF Buckets require Xet `/batch` upload)",
+                config.target.owner, config.target.name
+            ),
+            hint: "use `hf://datasets/<owner>/<repo>` for non-LFS trace uploads, `--dry-run` for offline planning, or `prepare --atif` for local export".to_owned(),
+        });
+    }
     if !config.allow_hf_upload {
         return Err(CollectorError::SafetyBlock {
             code: "hf_consent_required",
@@ -949,7 +959,7 @@ async fn upload_to_hf_dataset(
                     message: format!(
                         "Hugging Face Dataset preupload requires Git LFS for `{path}`, which is not supported by inline base64 commits"
                     ),
-                    hint: "target a Hugging Face Bucket (`hf://buckets/<owner>/<bucket>`) for large/LFS trace files".to_owned(),
+                    hint: "split or trim the trace below 10 MiB, or export locally with `prepare --atif` (Git LFS and HF Bucket Xet `/batch` uploads are not yet supported)".to_owned(),
                 });
             }
         }
@@ -962,7 +972,7 @@ async fn upload_to_hf_dataset(
                     member.remote_path,
                     member.bytes.len()
                 ),
-                hint: "target a Hugging Face Bucket (`hf://buckets/<owner>/<bucket>`) for large trace files".to_owned(),
+                hint: "split or trim the trace below 10 MiB, or export locally with `prepare --atif` (Git LFS and HF Bucket Xet `/batch` uploads are not yet supported)".to_owned(),
             });
         }
     }

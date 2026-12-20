@@ -239,20 +239,36 @@ impl Model {
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
-        for f in ["config.json", "tokenizer.json", "model.safetensors"] {
-            if !dir.join(f).is_file() {
-                let from = if std::env::var_os("EG2_MODEL_DIR").is_some() { " (EG2_MODEL_DIR)" } else { "" };
-                return Err(anyhow!("no EmbeddingGemma 2 checkpoint in {}{from}: {f} is missing; {GET_IT}", dir.display()));
-            }
-        }
-        let json: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+        let encoder_dir = if dir.join("model.safetensors").is_file() && dir.join("config.json").is_file() {
+            dir.to_path_buf()
+        } else if dir.join("encoder/model.safetensors").is_file() && dir.join("encoder/config.json").is_file() {
+            dir.join("encoder")
+        } else {
+            let from = if std::env::var_os("EG2_MODEL_DIR").is_some() { " (EG2_MODEL_DIR)" } else { "" };
+            return Err(anyhow!(
+                "no EmbeddingGemma 2 checkpoint in {}{from}: config.json or model.safetensors is missing (checked root and encoder/); {GET_IT}",
+                dir.display()
+            ));
+        };
+        let tokenizer_dir = if dir.join("tokenizer.json").is_file() {
+            dir.to_path_buf()
+        } else if dir.join("tokenizer/tokenizer.json").is_file() {
+            dir.join("tokenizer")
+        } else {
+            let from = if std::env::var_os("EG2_MODEL_DIR").is_some() { " (EG2_MODEL_DIR)" } else { "" };
+            return Err(anyhow!(
+                "no EmbeddingGemma 2 tokenizer in {}{from}: tokenizer.json is missing (checked root and tokenizer/); {GET_IT}",
+                dir.display()
+            ));
+        };
+        let json: Value = serde_json::from_slice(&std::fs::read(encoder_dir.join("config.json"))?)?;
         let cfg = Config::from_json(&json)?;
         let vision_cfg = VisionConfig::from_json(&json)?;
         // The tokenizer first: parsing its 31 MB JSON briefly takes ~315 MB, which would otherwise stack on top of
         // the weights and set the process's peak.
-        let tokenizer = TextTokenizer::load(dir, MAX_TOKENS)?;
+        let tokenizer = TextTokenizer::load(&tokenizer_dir, MAX_TOKENS)?;
         trim_heap();
-        let model_path = dir.join("model.safetensors");
+        let model_path = encoder_dir.join("model.safetensors");
         let st_file = SafetensorsFile::open(&model_path)?;
         let (d, nl, pd) = (cfg.hidden, cfg.layers.len(), cfg.ple_dim);
         let prefix: &'static str = if st_file.has("language_model.embed_tokens.weight") {

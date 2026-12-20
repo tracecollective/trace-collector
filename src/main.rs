@@ -333,6 +333,18 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                     hint: "pass `--hf-target hf://buckets/<owner>/<bucket>` or `--hf-target hf://datasets/<owner>/<repo>`".to_owned(),
                 })?;
                 let parsed_target: HfTarget = raw_target.parse()?;
+                // Reject unsupported live HF Bucket uploads BEFORE reading any credential file or env var!
+                if mode == SubmitMode::Live
+                    && parsed_target.surface == trace_collector::upload_hf::HfSurface::Bucket
+                {
+                    return Err(CollectorError::InvalidInput {
+                        message: format!(
+                            "live Hugging Face Storage Bucket upload (`hf://buckets/{}/{}`) is not yet supported (official HF Buckets require Xet `/batch` upload)",
+                            parsed_target.owner, parsed_target.name
+                        ),
+                        hint: "use `hf://datasets/<owner>/<repo>` for non-LFS trace uploads, `--dry-run` for offline planning, or `prepare --atif` for local export".to_owned(),
+                    });
+                }
                 let mut hf_cfg = HfUploadConfig::new(parsed_target);
                 hf_cfg.hub_origin = hf_hub_origin;
                 hf_cfg.visibility = hf_visibility;

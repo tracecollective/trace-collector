@@ -1302,6 +1302,43 @@ fn delivery_enforces_archive_bound_holds_rejections_and_review_quickstart() {
         .expect_err("rejected archive must fail closed on dry-run");
     assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
 
+    // Blocker #1d2: Rejected archive is ALSO blocked from a DIFFERENT workspace via global decisions.json!
+    let other_ws_root = dir.path().join("other_ws");
+    let req_rejected_other_ws = trace_collector::submit::SubmitRequest {
+        archive_path: clean_pkg.archive_path.clone(),
+        workspace_dir: other_ws_root,
+        mode: trace_collector::submit::SubmitMode::DryRun,
+        credential_profile: trace_collector::trufflehog::CredentialProfile::Core,
+        tc: None,
+        hf: Some(trace_collector::submit::HfSubmitTarget {
+            config: trace_collector::upload_hf::HfUploadConfig::new(
+                "hf://datasets/example/synthetic"
+                    .parse()
+                    .expect("parse hf target"),
+            ),
+            hf_token: None,
+        }),
+    };
+    let err = rt
+        .block_on(trace_collector::submit::execute_submit(
+            &req_rejected_other_ws,
+            None,
+            None,
+        ))
+        .expect_err("rejected archive must remain blocked across different workspaces");
+    assert_eq!(err.exit_code(), ExitCode::SafetyBlock);
+
+    // Blocker #3b: Multiple `.tc.tar.zst` archives in one prepared dir must fail closed (unambiguous).
+    let multi_dir = dir.path().join("multi_prepared");
+    fs::create_dir_all(&multi_dir).expect("mkdir multi");
+    fs::copy(&held_pkg.archive_path, multi_dir.join("aaa.tc.tar.zst")).expect("copy a");
+    fs::copy(&clean_pkg.archive_path, multi_dir.join("bbb.tc.tar.zst")).expect("copy b");
+    let multi_err = load_review_target(&multi_dir.to_string_lossy(), &ws_root)
+        .expect_err("multiple archives in prepared dir must require explicit selection");
+    assert_eq!(multi_err.exit_code(), ExitCode::InvalidInput);
+    assert!(multi_err.to_string().contains("aaa.tc.tar.zst"));
+    assert!(multi_err.to_string().contains("bbb.tc.tar.zst"));
+
     // Blocker #1e: Mandatory Gitleaks hold can NEVER be approved/overridden.
     ws.record_held(RecordHeldInput {
         session_id: "sess-gl-hold",

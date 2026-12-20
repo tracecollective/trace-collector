@@ -1,6 +1,6 @@
 //! Read-only readiness check (`trace-collector doctor [--json]`).
 
-use crate::detector::resolve_model_dir;
+use crate::detector::{resolve_model_dir, resolve_model_files};
 use crate::gitleaks::{GitleaksStatus, probe_gitleaks};
 use crate::trufflehog::{TrufflehogStatus, probe_trufflehog};
 use serde::Serialize;
@@ -86,17 +86,18 @@ fn probe_model(explicit_model_dir: Option<&Path>) -> ModelStatus {
         };
     };
 
-    let has_model = dir.join("model.safetensors").is_file();
-    let has_head = dir.join("head.safetensors").is_file();
-    let has_config = dir.join("config.json").is_file();
-    let has_tok = dir.join("tokenizer.json").is_file();
-    let has_eg2tok = dir.join("tokenizer.eg2tok").is_file();
-    let available = has_model && has_head && has_config && has_tok;
+    let files = resolve_model_files(&dir);
+    let has_model = files.model_safetensors.is_some();
+    let has_head = files.head_safetensors.is_some();
+    let has_config = files.config_json.is_some();
+    let has_tok = files.tokenizer_json.is_some();
+    let has_eg2tok = files.tokenizer_eg2tok.is_some();
+    let available = files.is_complete();
 
     let detail = if available {
         "ready (nekomimi-llc/egemma-pii-secrets)".to_owned()
     } else {
-        "incomplete model directory (need model.safetensors, head.safetensors, config.json, tokenizer.json)".to_owned()
+        "incomplete model directory (need head.safetensors + model.safetensors, config.json, tokenizer.json in root or upstream encoder/ + tokenizer/ subdirs)".to_owned()
     };
 
     ModelStatus {

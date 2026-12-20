@@ -18,8 +18,89 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 /// Versioned workspace state format identifier.
 pub const WORKSPACE_STATE_FORMAT: &str = "trace-collective/workspace-state/v1";
+/// Versioned per-user global decisions ledger format identifier.
+pub const DECISIONS_FORMAT: &str = "trace-collective/decisions/v1";
 /// Default local workspace directory path.
 pub const DEFAULT_WORKSPACE: &str = ".tc-workspace";
+
+/// Per-user rejected-archive ledger entry persisted under
+/// `$XDG_STATE_HOME/trace-collector/decisions.json` (or
+/// `~/.local/state/trace-collector/decisions.json`, mode `0600`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedArchiveEntry {
+    pub archive_sha256: Option<String>,
+    pub primary_member_sha256: Option<String>,
+    pub session_id: String,
+    pub reason: Option<String>,
+    pub rejected_at: String,
+}
+
+/// Per-user global decisions ledger so rejecting an archive in ANY workspace
+/// blocks delivery (live `submit` and `--dry-run`) across ALL workspaces.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalDecisions {
+    pub format: String,
+    #[serde(default)]
+    pub rejected_archives: BTreeMap<String, RejectedArchiveEntry>,
+    #[serde(default)]
+    pub rejected_primary_digests: BTreeMap<String, RejectedArchiveEntry>,
+}
+
+fn global_decisions_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("trace-collector/decisions.json"));
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".local/state/trace-collector/decisions.json"))
+}
+
+fn load_global_decisions() -> Result<GlobalDecisions, CollectorError> {
+    let Some(path) = global_decisions_path() else {
+        return Ok(GlobalDecisions {
+            format: DECISIONS_FORMAT.to_owned(),
+            rejected_archives: BTreeMap::new(),
+            rejected_primary_digests: BTreeMap::new(),
+        });
+    };
+    if !path.exists() {
+        return Ok(GlobalDecisions {
+            format: DECISIONS_FORMAT.to_owned(),
+            rejected_archives: BTreeMap::new(),
+            rejected_primary_digests: BTreeMap::new(),
+        });
+    }
+    let raw = read_regular_file(&path)?;
+    let parsed: GlobalDecisions = serde_json::from_slice(&raw)?;
+    Ok(parsed)
+}
+
+fn persist_global_rejection(entry: &RejectedArchiveEntry) -> Result<(), CollectorError> {
+    let Some(path) = global_decisions_path() else {
+        return Ok(());
+    };
+    let mut decisions = load_global_decisions().unwrap_or_else(|_| GlobalDecisions {
+        format: DECISIONS_FORMAT.to_owned(),
+        rejected_archives: BTreeMap::new(),
+        rejected_primary_digests: BTreeMap::new(),
+    });
+    decisions.format = DECISIONS_FORMAT.to_owned();
+    if let Some(sha) = &entry.archive_sha256 {
+        decisions
+            .rejected_archives
+            .insert(sha.clone(), entry.clone());
+    }
+    if let Some(psha) = &entry.primary_member_sha256 {
+        decisions
+            .rejected_primary_digests
+            .insert(psha.clone(), entry.clone());
+    }
+    let mut payload = serde_json::to_vec_pretty(&decisions)?;
+    payload.push(b'\n');
+    private_write(&path, &payload)
+}
 
 /// Status of a session tracked in the local workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -678,6 +759,16 @@ impl Workspace {
         record.updated_at = now_iso8601_utc();
         let updated = record.clone();
         self.save(&state)?;
+        if updated.archive_sha256.is_some() || updated.artifact_sha256.is_some() {
+            let entry = RejectedArchiveEntry {
+                archive_sha256: updated.archive_sha256.clone(),
+                primary_member_sha256: updated.artifact_sha256.clone(),
+                session_id: updated.session_id.clone(),
+                reason: updated.reject_reason.clone(),
+                rejected_at: updated.updated_at.clone(),
+            };
+            persist_global_rejection(&entry)?;
+        }
         Ok(updated)
     }
 
@@ -776,6 +867,31 @@ impl Workspace {
         primary_member_sha256: Option<&str>,
         has_ignored_file_omission: bool,
     ) -> Result<(), CollectorError> {
+        // 0. Check per-user global digest-bound rejection ledger across ALL workspaces.
+        let global = load_global_decisions()?;
+        if let Some(entry) = global.rejected_archives.get(archive_sha256) {
+            return Err(CollectorError::SafetyBlock {
+                code: "archive_rejected_globally",
+                message: format!(
+                    "delivery blocked: archive `{archive_sha256}` was permanently rejected (session `{}`)",
+                    entry.session_id
+                ),
+                hint: "rejected archives are permanently blocked across all workspaces (live submit and --dry-run)".to_owned(),
+            });
+        }
+        if let Some(psha) = primary_member_sha256
+            && let Some(entry) = global.rejected_primary_digests.get(psha)
+        {
+            return Err(CollectorError::SafetyBlock {
+                code: "archive_rejected_globally",
+                message: format!(
+                    "delivery blocked: archive primary payload `{psha}` was permanently rejected (session `{}`)",
+                    entry.session_id
+                ),
+                hint: "rejected archives are permanently blocked across all workspaces (live submit and --dry-run)".to_owned(),
+            });
+        }
+
         let state = self.load()?;
         let mut explicitly_approved_for_exact_archive = false;
 

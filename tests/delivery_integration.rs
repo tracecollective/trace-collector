@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::tempdir;
@@ -579,20 +580,14 @@ async fn hf_buckets_and_datasets_sniff_preflight_private_default_and_zero_tc_lea
     let (pi_plan, _) = plan_hf_upload(&non_native_env, &pi_cfg).expect("pi plan");
     assert_eq!(pi_plan.files[0].strategy, "derivative_pi");
 
-    // 3. Live HF Storage Bucket upload fails closed with clear unsupported-mode error
+    // 3. Live HF Storage Bucket upload fails closed with ZERO HTTP calls
     //    (official HF Buckets require Xet `/batch`; `--dry-run` planning remains supported).
-    let bucket_transport = MockTransport::new(|req| {
-        if req.method == HttpMethod::Get && req.url.ends_with("/api/buckets/alice/traces") {
-            return Ok(json_resp(404, &json!({ "error": "not found" })));
-        }
-        if req.method == HttpMethod::Post && req.url.ends_with("/api/buckets/alice/traces") {
-            let body: Value =
-                serde_json::from_slice(&req.body.materialize_bytes().expect("body")).expect("json");
-            assert_eq!(body["private"], json!(true), "must default to private=true");
-            return Ok(json_resp(201, &json!({ "ok": true })));
-        }
+    let bucket_http_calls = Arc::new(AtomicUsize::new(0));
+    let bucket_calls_ref = Arc::clone(&bucket_http_calls);
+    let bucket_transport = MockTransport::new(move |req| {
+        bucket_calls_ref.fetch_add(1, Ordering::SeqCst);
         panic!(
-            "unexpected bucket request: {} {}",
+            "live HF bucket rejection must make 0 HTTP calls, saw: {} {}",
             req.method.as_str(),
             req.url
         );
@@ -603,9 +598,14 @@ async fn hf_buckets_and_datasets_sniff_preflight_private_default_and_zero_tc_lea
     bucket_cfg.allow_hf_upload = true;
     let bucket_err = upload_to_hf(&env, &bucket_cfg, "hf-tok", bucket_transport)
         .await
-        .expect_err("live HF bucket upload must fail closed until Xet /batch is implemented");
+        .expect_err("live HF bucket upload must fail closed before any network call");
     assert_eq!(bucket_err.exit_code(), ExitCode::InvalidInput);
     assert!(bucket_err.to_string().contains("Xet `/batch`"));
+    assert_eq!(
+        bucket_http_calls.load(Ordering::SeqCst),
+        0,
+        "live HF bucket rejection must issue zero HTTP requests"
+    );
 
     // 4. Public HF dataset without --allow-public-hf is refused with SafetyBlock.
     let dataset_target: HfTarget = "hf://datasets/alice/agent-traces".parse().expect("ds");
@@ -890,7 +890,7 @@ fn hf_visibility_check_fails_closed_on_malformed_or_missing_private_field() {
 
     // Mock HF API returning HTTP 200 with malformed JSON (previously failed open as private=true!).
     let transport: Arc<dyn HttpTransport> = MockTransport::new(|req| {
-        if req.method == HttpMethod::Get && req.url.contains("/api/buckets/") {
+        if req.method == HttpMethod::Get && req.url.contains("/api/datasets/") {
             return Ok(HttpResponse {
                 status: 200,
                 headers: BTreeMap::new(),
@@ -905,7 +905,7 @@ fn hf_visibility_check_fails_closed_on_malformed_or_missing_private_field() {
     });
 
     let mut cfg = HfUploadConfig::new(
-        "hf://buckets/alice/traces"
+        "hf://datasets/alice/traces"
             .parse::<HfTarget>()
             .expect("parse target"),
     );

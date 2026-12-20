@@ -687,10 +687,46 @@ pub fn load_review_target(
             }
         }
         archives.sort();
+        if archives.len() > 1 {
+            let names: Vec<String> = archives
+                .iter()
+                .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+                .collect();
+            return Err(CollectorError::InvalidInput {
+                message: format!(
+                    "multiple prepared archives found in {} ({}); pass an explicit archive path",
+                    candidate.display(),
+                    names.join(", ")
+                ),
+                hint: format!(
+                    "run `trace-collector review {}/{}` (or select the exact `.tc.tar.zst` file)",
+                    candidate.display(),
+                    names[0]
+                ),
+            });
+        }
         if let Some(archive) = archives.into_iter().next() {
             return load_review_from_envelope_archive(&archive);
         }
         jsonls.sort();
+        if jsonls.len() > 1 {
+            let names: Vec<String> = jsonls
+                .iter()
+                .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+                .collect();
+            return Err(CollectorError::InvalidInput {
+                message: format!(
+                    "multiple prepared JSONL files found in {} ({}); pass an explicit file path",
+                    candidate.display(),
+                    names.join(", ")
+                ),
+                hint: format!(
+                    "run `trace-collector review {}/{}`",
+                    candidate.display(),
+                    names[0]
+                ),
+            });
+        }
         if let Some(jsonl) = jsonls.into_iter().next() {
             return load_review_target(&jsonl.to_string_lossy(), workspace_root);
         }

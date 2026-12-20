@@ -1,7 +1,8 @@
-//! Official ATIF v2.0.0 `.atif.jsonl` derivative exporter with first-class
+//! Lossy ATIF v2.0.0 `.atif.jsonl` derivative exporter with first-class
 //! `modified_fields` (`RedactionInfo[]`) metadata.
 //!
-//! Emits strict ATIF v2.0 `trajectories` NDJSON validated against `atif[pydantic]==2.0.0`:
+//! Native preservation in `envelope-v1` remains primary; this exporter produces
+//! a disclosed lossy portable derivative validated against `atif[pydantic]==2.0.0`:
 //! - Line 1: `MetaRecord` (`type = "meta"`, `meta.schema_version = "ATIF-v2.0"`,
 //!   `meta.document_type = "trajectories"`, `meta.manifest.trajectories`, `meta.extensions`)
 //! - Line 2: `TrajectoryRecord` (`type = "trajectory"`, `trajectory_id`, `trajectory = { ... }`)
@@ -12,7 +13,7 @@ use crate::redactor::{FieldModification, RedactedTrace};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Official ATIF v2.0 schema version string.
 pub const ATIF_SCHEMA_VERSION: &str = "ATIF-v2.0";
@@ -134,11 +135,29 @@ struct AtifAction {
     arguments: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     canonical: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    output: Vec<AtifOutputPart>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AtifOutputPart {
+    Text {
+        text: String,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        modified_fields: BTreeMap<&'static str, AtifFieldMod>,
+    },
 }
 
 struct ExtractedAction {
+    source_call_id: Option<String>,
     tool_name: String,
     arguments: Option<Value>,
+}
+
+struct ExtractedToolResult {
+    source_call_id: Option<String>,
+    text: String,
 }
 
 /// Derive a strict ATIF v2.0 `traj-<32-lowercase-hex>` identifier from `envelope_id`.
@@ -169,53 +188,87 @@ pub fn render_atif_v2_jsonl(
     envelope_id: &str,
 ) -> Result<String, CollectorError> {
     let trajectory_id = make_trajectory_id(envelope_id);
-    let mut steps = Vec::with_capacity(trace.records.len());
+    let mut steps: Vec<AtifStep> = Vec::with_capacity(trace.records.len());
+    let mut call_index: HashMap<String, (usize, usize)> = HashMap::new();
     let mut next_call_num = 1usize;
 
-    for (idx, (rec, mods)) in trace
+    for (rec, mods) in trace
         .records
         .iter()
         .zip(trace.per_record_modifications.iter())
-        .enumerate()
     {
+        // Check if this record is a tool_result / function_call_output that links to a prior action.
+        let tool_results = extract_tool_results(rec);
+        if !tool_results.is_empty() && is_pure_tool_result_record(rec) {
+            let mut all_linked = true;
+            for tr in &tool_results {
+                if let Some(cid) = tr.source_call_id.as_deref()
+                    && let Some(&(step_idx, act_idx)) = call_index.get(cid)
+                {
+                    let mut out_mods = BTreeMap::new();
+                    let redactions = aggregate_visible_text_redactions(mods, &tr.text);
+                    if !redactions.is_empty() {
+                        out_mods.insert("text", AtifFieldMod { redactions });
+                    }
+                    steps[step_idx].actions[act_idx]
+                        .output
+                        .push(AtifOutputPart::Text {
+                            text: tr.text.clone(),
+                            modified_fields: out_mods,
+                        });
+                } else {
+                    all_linked = false;
+                }
+            }
+            if all_linked {
+                continue;
+            }
+        }
+
         let raw_role = infer_role(rec);
-        let source = map_role_to_atif_source(&raw_role);
+        let source = if !tool_results.is_empty() && is_pure_tool_result_record(rec) {
+            "agent"
+        } else {
+            map_role_to_atif_source(&raw_role)
+        };
         let preview_text = extract_preview_text(rec);
         let extracted_actions = extract_actions(rec);
 
         let mut content_parts: Vec<AtifContentPart> = Vec::new();
         let mut actions: Vec<AtifAction> = Vec::new();
 
-        let redactions = aggregate_redactions(mods);
-        let mut text_mod_fields = BTreeMap::new();
-        if !redactions.is_empty() {
-            text_mod_fields.insert("text", AtifFieldMod { redactions });
-        }
-
         if let Some(text) = preview_text {
+            let mut text_mod_fields = BTreeMap::new();
+            let redactions = aggregate_visible_text_redactions(mods, &text);
+            if !redactions.is_empty() {
+                text_mod_fields.insert("text", AtifFieldMod { redactions });
+            }
             content_parts.push(AtifContentPart::Text {
                 text,
                 modified_fields: text_mod_fields,
             });
-        } else if !text_mod_fields.is_empty() || extracted_actions.is_empty() {
+        } else if extracted_actions.is_empty() {
             content_parts.push(AtifContentPart::Text {
                 text: String::new(),
-                modified_fields: text_mod_fields,
+                modified_fields: BTreeMap::new(),
             });
         }
 
-        // ATIF v2.0.0: actions belong on `agent` steps. If a non-agent record somehow
-        // carries tool calls, promote source to `agent` so schema validation stays clean.
+        // ATIF v2.0.0: actions belong on `agent` steps.
         let effective_source = if !extracted_actions.is_empty() {
             "agent"
         } else {
             source
         };
 
+        let this_step_idx = steps.len();
         for act in extracted_actions {
             let action_id = format!("call-{next_call_num}");
             next_call_num += 1;
             let canonical = build_canonical_overlay(&act.tool_name, act.arguments.as_ref());
+            if let Some(src_cid) = act.source_call_id {
+                call_index.insert(src_cid, (this_step_idx, actions.len()));
+            }
             content_parts.push(AtifContentPart::Action {
                 action_id: action_id.clone(),
             });
@@ -225,6 +278,7 @@ pub fn render_atif_v2_jsonl(
                 name: act.tool_name,
                 arguments: act.arguments,
                 canonical,
+                output: Vec::new(),
             });
         }
 
@@ -239,12 +293,17 @@ pub fn render_atif_v2_jsonl(
         };
 
         steps.push(AtifStep {
-            step_id: idx + 1,
+            step_id: this_step_idx + 1,
             source: effective_source,
             content: content_parts,
             actions,
             stop_reason,
         });
+    }
+
+    // Re-assign contiguous 1-based step_ids.
+    for (idx, step) in steps.iter_mut().enumerate() {
+        step.step_id = idx + 1;
     }
 
     let step_count = steps.len();
@@ -257,6 +316,12 @@ pub fn render_atif_v2_jsonl(
             "format": "tc-atif-v2-derivative/1",
             "envelope_id": envelope_id,
             "source_harness": harness_name,
+            "native_lossless": false,
+            "losses": [
+                "native_fields_unmapped",
+                "original_timestamps_unavailable",
+                "original_branch_structure_unmapped"
+            ],
             "redaction_applied": !trace.omissions.is_empty(),
             "opaque_ciphertext_policy": trace.opaque_ciphertext_policy.as_str(),
             "omissions": &trace.omissions,
@@ -314,10 +379,21 @@ pub fn render_atif_v2_jsonl(
     Ok(out)
 }
 
-fn aggregate_redactions(mods: &BTreeMap<String, FieldModification>) -> Vec<AtifRedactionInfo> {
+/// Aggregate redaction metadata ONLY when the visible rendered text actually
+/// contains a `[REDACTED:` or `[OMITTED:` marker and the modification pointer
+/// belongs to a content/payload field (never for metadata-only edits).
+fn aggregate_visible_text_redactions(
+    mods: &BTreeMap<String, FieldModification>,
+    visible_text: &str,
+) -> Vec<AtifRedactionInfo> {
+    if visible_text.is_empty()
+        || (!visible_text.contains("[REDACTED:") && !visible_text.contains("[OMITTED:"))
+    {
+        return Vec::new();
+    }
     let mut counts: BTreeMap<(&'static str, &'static str, String), usize> = BTreeMap::new();
-    for m in mods.values() {
-        if m.count == 0 {
+    for (ptr, m) in mods {
+        if m.count == 0 || !is_visible_content_pointer(ptr) {
             continue;
         }
         let code = format!("tc:{}", m.code.to_ascii_lowercase());
@@ -332,6 +408,130 @@ fn aggregate_redactions(mods: &BTreeMap<String, FieldModification>) -> Vec<AtifR
             count,
         })
         .collect()
+}
+
+fn is_visible_content_pointer(ptr: &str) -> bool {
+    [
+        "/content",
+        "/text",
+        "/message/content",
+        "/payload/text",
+        "/payload/message",
+        "/payload/content",
+        "/payload/output",
+        "/payload/arguments",
+        "/payload/input",
+        "/payload/encrypted_content",
+        "/payload/summary",
+        "/data/text",
+        "/data/content",
+        "/parts",
+        "/tool_calls",
+        "/message/tool_calls",
+        "/payload/tool_calls",
+        "/data/tool_calls",
+        "/tool_result",
+    ]
+    .iter()
+    .any(|prefix| ptr == *prefix || ptr.starts_with(&format!("{prefix}/")))
+}
+
+fn is_pure_tool_result_record(rec: &Value) -> bool {
+    if let Some(pt) = rec.pointer("/payload/type").and_then(Value::as_str)
+        && matches!(pt, "function_call_output" | "custom_tool_call_output")
+    {
+        return true;
+    }
+    if rec.pointer("/message/role").and_then(Value::as_str) == Some("toolResult") {
+        return true;
+    }
+    for ptr in ["/message/content", "/content"] {
+        if let Some(arr) = rec.pointer(ptr).and_then(Value::as_array)
+            && !arr.is_empty()
+            && arr
+                .iter()
+                .all(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_tool_results(rec: &Value) -> Vec<ExtractedToolResult> {
+    let mut out = Vec::new();
+    // 1. Codex function_call_output / custom_tool_call_output
+    if let Some(pt) = rec.pointer("/payload/type").and_then(Value::as_str)
+        && matches!(pt, "function_call_output" | "custom_tool_call_output")
+    {
+        let cid = rec
+            .pointer("/payload/call_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut parts = Vec::new();
+        if let Some(v) = rec.pointer("/payload/output") {
+            extract_block_text(v, &mut parts);
+        }
+        out.push(ExtractedToolResult {
+            source_call_id: cid,
+            text: parts.join("\n"),
+        });
+        return out;
+    }
+    // 2. Pi toolResult message
+    if rec.pointer("/message/role").and_then(Value::as_str) == Some("toolResult") {
+        let cid = rec
+            .pointer("/message/toolCallId")
+            .or_else(|| rec.pointer("/message/tool_call_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut parts = Vec::new();
+        if let Some(v) = rec.pointer("/message/content") {
+            match v {
+                Value::Array(items) => {
+                    for item in items {
+                        extract_block_text(item, &mut parts);
+                    }
+                }
+                other => extract_block_text(other, &mut parts),
+            }
+        }
+        out.push(ExtractedToolResult {
+            source_call_id: cid,
+            text: parts.join("\n"),
+        });
+        return out;
+    }
+    // 3. Claude Code `tool_result` blocks inside `/message/content` or `/content`
+    for ptr in ["/message/content", "/content"] {
+        if let Some(arr) = rec.pointer(ptr).and_then(Value::as_array) {
+            for item in arr {
+                if item.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    let cid = item
+                        .get("tool_use_id")
+                        .or_else(|| item.get("call_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let mut parts = Vec::new();
+                    if let Some(c) = item.get("content") {
+                        match c {
+                            Value::Array(sub) => {
+                                for s in sub {
+                                    extract_block_text(s, &mut parts);
+                                }
+                            }
+                            other => extract_block_text(other, &mut parts),
+                        }
+                    }
+                    out.push(ExtractedToolResult {
+                        source_call_id: cid,
+                        text: parts.join("\n"),
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 fn map_role_to_atif_source(role: &str) -> &'static str {
@@ -529,10 +729,10 @@ fn extract_block_text(val: &Value, out: &mut Vec<String>) {
 
 fn extract_actions(rec: &Value) -> Vec<ExtractedAction> {
     let mut actions = Vec::new();
-    for (name_ptr, arg_ptr) in [
-        ("/payload/name", "/payload/arguments"),
-        ("/tool_use/name", "/tool_use/input"),
-        ("/name", "/arguments"),
+    for (name_ptr, arg_ptr, id_ptr) in [
+        ("/payload/name", "/payload/arguments", "/payload/call_id"),
+        ("/tool_use/name", "/tool_use/input", "/tool_use/id"),
+        ("/name", "/arguments", "/call_id"),
     ] {
         if let Some(name) = rec.pointer(name_ptr).and_then(Value::as_str)
             && !name.is_empty()
@@ -541,7 +741,13 @@ fn extract_actions(rec: &Value) -> Vec<ExtractedAction> {
                 .pointer(arg_ptr)
                 .or_else(|| rec.pointer("/payload/input"))
                 .and_then(normalize_arguments_object);
+            let source_call_id = rec
+                .pointer(id_ptr)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             actions.push(ExtractedAction {
+                source_call_id,
                 tool_name: name.to_owned(),
                 arguments: args,
             });
@@ -566,7 +772,9 @@ fn extract_actions(rec: &Value) -> Vec<ExtractedAction> {
                 ) && let Some(name) = extract_tool_call_name(item)
                 {
                     let args = extract_tool_call_args(item);
+                    let source_call_id = extract_tool_call_id(item);
                     actions.push(ExtractedAction {
+                        source_call_id,
                         tool_name: name.to_owned(),
                         arguments: args,
                     });
@@ -596,6 +804,7 @@ fn extract_tool_calls_actions(val: &Value, actions: &mut Vec<ExtractedAction>) {
             for item in items {
                 if let Some(name) = extract_tool_call_name(item) {
                     actions.push(ExtractedAction {
+                        source_call_id: extract_tool_call_id(item),
                         tool_name: name.to_owned(),
                         arguments: extract_tool_call_args(item),
                     });
@@ -610,6 +819,7 @@ fn extract_tool_calls_actions(val: &Value, actions: &mut Vec<ExtractedAction>) {
                 for item in &items {
                     if let Some(name) = extract_tool_call_name(item) {
                         actions.push(ExtractedAction {
+                            source_call_id: extract_tool_call_id(item),
                             tool_name: name.to_owned(),
                             arguments: extract_tool_call_args(item),
                         });
@@ -619,6 +829,16 @@ fn extract_tool_calls_actions(val: &Value, actions: &mut Vec<ExtractedAction>) {
         }
         _ => {}
     }
+}
+
+fn extract_tool_call_id(item: &Value) -> Option<String> {
+    item.get("id")
+        .or_else(|| item.get("call_id"))
+        .or_else(|| item.get("callID"))
+        .or_else(|| item.get("tool_call_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn extract_tool_call_name(item: &Value) -> Option<&str> {
@@ -1041,10 +1261,19 @@ mod tests {
         .expect("redact claude");
         let cc_atif = render_atif_v2_jsonl(&cc_redacted, "env-cc").expect("atif cc");
         let (_, _, cc_steps) = parse_atif_lines(&cc_atif);
+        // Claude Code `tool_result` links directly to the prior `tool_use` action's `output`
+        // instead of emitting a separate bogus `user` step!
+        assert_eq!(cc_steps.len(), 1);
         assert_eq!(cc_steps[0]["step"]["actions"][0]["name"], "Edit");
         assert_eq!(
-            cc_steps[1]["step"]["content"][0]["text"],
+            cc_steps[0]["step"]["actions"][0]["output"][0]["text"],
             "Updated for [REDACTED:EMAIL]"
+        );
+        assert!(
+            !cc_steps[0]["step"]["actions"][0]["output"][0]["modified_fields"]["text"]["redactions"]
+                .as_array()
+                .expect("tool output redactions")
+                .is_empty()
         );
 
         // 5. OpenCode (v2 & v1)

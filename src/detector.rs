@@ -236,54 +236,111 @@ impl std::fmt::Debug for Eg2CpuDetector {
     }
 }
 
+/// Resolved file paths inside an `egemma-pii-secrets` weights directory.
+/// Supports BOTH the flat cache layout (`model.safetensors`, `config.json`,
+/// `tokenizer.json`, `head.safetensors` at root) AND the upstream
+/// `hf download nekomimi-llc/egemma-pii-secrets` subdirectory layout
+/// (`head.safetensors` at root + `encoder/model.safetensors`,
+/// `encoder/config.json`, `tokenizer/tokenizer.json`).
+#[derive(Debug, Clone)]
+pub struct ResolvedModelFiles {
+    pub model_safetensors: Option<PathBuf>,
+    pub head_safetensors: Option<PathBuf>,
+    pub config_json: Option<PathBuf>,
+    pub tokenizer_json: Option<PathBuf>,
+    pub tokenizer_eg2tok: Option<PathBuf>,
+}
+
+impl ResolvedModelFiles {
+    /// Return `true` if all 4 required upstream model files are present.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.model_safetensors.is_some()
+            && self.head_safetensors.is_some()
+            && self.config_json.is_some()
+            && self.tokenizer_json.is_some()
+    }
+}
+
+/// Inspect a model directory and resolve required files across both flat and
+/// upstream `hf download` subdirectory layouts.
+#[must_use]
+pub fn resolve_model_files(dir: &Path) -> ResolvedModelFiles {
+    let pick = |candidates: &[&str]| -> Option<PathBuf> {
+        candidates
+            .iter()
+            .map(|rel| dir.join(rel))
+            .find(|p| p.is_file())
+    };
+    ResolvedModelFiles {
+        model_safetensors: pick(&["model.safetensors", "encoder/model.safetensors"]),
+        head_safetensors: pick(&["head.safetensors"]),
+        config_json: pick(&["config.json", "encoder/config.json"]),
+        tokenizer_json: pick(&["tokenizer.json", "tokenizer/tokenizer.json"]),
+        tokenizer_eg2tok: pick(&["tokenizer.eg2tok", "tokenizer/tokenizer.eg2tok"]),
+    }
+}
+
 impl Eg2CpuDetector {
     /// Load `model.safetensors`, `head.safetensors`, and `tokenizer.eg2tok`
     /// (falling back to `tokenizer.json` only if `tokenizer.eg2tok` is absent).
+    /// Accepts both flat and upstream `hf download` subdirectory layouts.
     ///
     /// # Errors
     /// Returns [`CollectorError::Environment`] or [`CollectorError::Detector`] if
     /// weights or tokenizer files are missing or invalid.
     pub fn load(model_dir: &Path) -> Result<Self, CollectorError> {
-        let head_path = model_dir.join("head.safetensors");
-        if !model_dir.join("model.safetensors").is_file() || !head_path.is_file() {
+        let files = resolve_model_files(model_dir);
+        let (Some(model_path), Some(head_path), Some(config_path), Some(tok_json_path)) = (
+            files.model_safetensors.as_deref(),
+            files.head_safetensors.as_deref(),
+            files.config_json.as_deref(),
+            files.tokenizer_json.as_deref(),
+        ) else {
             return Err(CollectorError::Environment {
                 message: format!(
                     "egemma-pii-secrets weights incomplete in {}",
                     model_dir.display()
                 ),
-                hint: "pass --model-dir <dir> containing model.safetensors, head.safetensors, config.json, and tokenizer.eg2tok (or tokenizer.json)".to_owned(),
+                hint: "pass --model-dir <dir> containing head.safetensors + model.safetensors, config.json, tokenizer.json (flat or upstream encoder/ + tokenizer/ layout)".to_owned(),
             });
-        }
+        };
 
         let model = Model::load(model_dir)
             .map_err(|e| CollectorError::Detector(format!("failed to load eg2cpu model: {e}")))?;
-        let head = TokenHead::load(&head_path)
+        let head = TokenHead::load(head_path)
             .map_err(|e| CollectorError::Detector(format!("failed to load TokenHead: {e}")))?;
 
-        let eg2tok_path = model_dir.join("tokenizer.eg2tok");
-        let (tokenizer, tok_filename) =
-            if eg2tok_path.is_file() && std::env::var("EG2_FAST_TOK").as_deref() != Ok("0") {
-                let fast = FastTokenizer::load(&eg2tok_path, SEQ_LEN).map_err(|e| {
-                    CollectorError::Detector(format!("failed to load tokenizer.eg2tok: {e}"))
-                })?;
-                (TokenizerBackend::Fast(fast), "tokenizer.eg2tok")
-            } else {
-                let tok_path = model_dir.join("tokenizer.json");
-                let mut hf = tokenizers::Tokenizer::from_file(&tok_path).map_err(|e| {
-                    CollectorError::Detector(format!("failed to load tokenizer.json: {e}"))
-                })?;
-                hf.with_truncation(Some(tokenizers::TruncationParams {
-                    max_length: SEQ_LEN,
-                    stride: STRIDE,
-                    ..Default::default()
-                }))
-                .map_err(|e| {
-                    CollectorError::Detector(format!("failed to configure truncation: {e}"))
-                })?;
-                (TokenizerBackend::Hf(Box::new(hf)), "tokenizer.json")
-            };
+        let tokenizer = if let Some(eg2tok_path) = files.tokenizer_eg2tok.as_deref()
+            && std::env::var("EG2_FAST_TOK").as_deref() != Ok("0")
+        {
+            let fast = FastTokenizer::load(eg2tok_path, SEQ_LEN).map_err(|e| {
+                CollectorError::Detector(format!("failed to load tokenizer.eg2tok: {e}"))
+            })?;
+            TokenizerBackend::Fast(fast)
+        } else {
+            let mut hf = tokenizers::Tokenizer::from_file(tok_json_path).map_err(|e| {
+                CollectorError::Detector(format!("failed to load tokenizer.json: {e}"))
+            })?;
+            hf.with_truncation(Some(tokenizers::TruncationParams {
+                max_length: SEQ_LEN,
+                stride: STRIDE,
+                ..Default::default()
+            }))
+            .map_err(|e| {
+                CollectorError::Detector(format!("failed to configure truncation: {e}"))
+            })?;
+            TokenizerBackend::Hf(Box::new(hf))
+        };
 
-        let verified_model_digest = compute_verified_model_digest(model_dir, tok_filename)?;
+        // Hash ONLY the 4 public upstream model files (never local-only tokenizer.eg2tok caches)
+        // so the verified model digest is identical across flat/subdir layouts and cache states.
+        let verified_model_digest = compute_verified_upstream_model_digest(&[
+            ("config.json", config_path),
+            ("head.safetensors", head_path),
+            ("model.safetensors", model_path),
+            ("tokenizer.json", tok_json_path),
+        ])?;
 
         Ok(Self {
             model,
@@ -373,29 +430,22 @@ impl Eg2CpuDetector {
     }
 }
 
-/// Compute a deterministic SHA-256 bundle digest over the actual verified on-disk
-/// model files (`config.json`, `head.safetensors`, `model.safetensors`, and active
-/// tokenizer file) so receipts never emit an unverified hardcoded revision string.
-fn compute_verified_model_digest(
-    model_dir: &Path,
-    tokenizer_filename: &str,
+/// Compute a deterministic SHA-256 bundle digest over the 4 public upstream
+/// model files (`config.json`, `head.safetensors`, `model.safetensors`, `tokenizer.json`),
+/// excluding private local-only cache assets like `tokenizer.eg2tok`.
+fn compute_verified_upstream_model_digest(
+    files: &[(&str, &Path)],
 ) -> Result<String, CollectorError> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
 
-    let mut files = vec![
-        "config.json",
-        "head.safetensors",
-        "model.safetensors",
-        tokenizer_filename,
-    ];
-    files.sort_unstable();
+    let mut sorted: Vec<(&str, &Path)> = files.to_vec();
+    sorted.sort_by_key(|(name, _)| *name);
 
     let mut manifest_hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
-    for name in files {
-        let path = model_dir.join(name);
-        let mut f = std::fs::File::open(&path).map_err(|e| {
+    for (canonical_name, path) in sorted {
+        let mut f = std::fs::File::open(path).map_err(|e| {
             CollectorError::Detector(format!(
                 "failed to verify model file {} on disk: {e}",
                 path.display()
@@ -404,7 +454,7 @@ fn compute_verified_model_digest(
         let mut file_hasher = Sha256::new();
         loop {
             let n = f.read(&mut buf).map_err(|e| {
-                CollectorError::Detector(format!("failed reading model file {name}: {e}"))
+                CollectorError::Detector(format!("failed reading model file {canonical_name}: {e}"))
             })?;
             if n == 0 {
                 break;
@@ -414,7 +464,7 @@ fn compute_verified_model_digest(
         let file_hex = format!("{:x}", file_hasher.finalize());
         manifest_hasher.update(file_hex.as_bytes());
         manifest_hasher.update(b"  ");
-        manifest_hasher.update(name.as_bytes());
+        manifest_hasher.update(canonical_name.as_bytes());
         manifest_hasher.update(b"\n");
     }
     Ok(format!("sha256:{:x}", manifest_hasher.finalize()))
@@ -747,7 +797,8 @@ const CACHE_MODEL_SUBPATHS: &[&str] = &[
 ];
 
 fn has_model_weights(dir: &Path) -> bool {
-    dir.join("model.safetensors").is_file() && dir.join("head.safetensors").is_file()
+    let files = resolve_model_files(dir);
+    files.model_safetensors.is_some() && files.head_safetensors.is_some()
 }
 
 fn resolve_model_dir_with_bases(
@@ -859,6 +910,88 @@ mod tests {
 
         let found_primary = resolve_model_dir_with_bases(None, &[], &[cache_root]);
         assert_eq!(found_primary.as_deref(), Some(primary.as_path()));
+    }
+
+    #[test]
+    fn upstream_hf_download_subdir_layout_resolves_and_matches_flat_digest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let flat = dir.path().join("flat");
+        let upstream = dir.path().join("upstream");
+        std::fs::create_dir_all(&flat).expect("mkdir flat");
+        std::fs::create_dir_all(upstream.join("encoder")).expect("mkdir encoder");
+        std::fs::create_dir_all(upstream.join("tokenizer")).expect("mkdir tokenizer");
+
+        for (rel_flat, rel_up, bytes) in [
+            (
+                "head.safetensors",
+                "head.safetensors",
+                b"head-bytes".as_slice(),
+            ),
+            (
+                "model.safetensors",
+                "encoder/model.safetensors",
+                b"model-bytes".as_slice(),
+            ),
+            (
+                "config.json",
+                "encoder/config.json",
+                b"{\"hidden_size\":1}".as_slice(),
+            ),
+            (
+                "tokenizer.json",
+                "tokenizer/tokenizer.json",
+                b"{}".as_slice(),
+            ),
+        ] {
+            std::fs::write(flat.join(rel_flat), bytes).expect("write flat");
+            std::fs::write(upstream.join(rel_up), bytes).expect("write upstream");
+        }
+        // Adding a local-only tokenizer.eg2tok cache must NOT change the public upstream digest.
+        std::fs::write(flat.join("tokenizer.eg2tok"), b"local-cache-only").expect("write eg2tok");
+
+        let flat_files = resolve_model_files(&flat);
+        let up_files = resolve_model_files(&upstream);
+        assert!(flat_files.is_complete());
+        assert!(up_files.is_complete());
+        assert!(has_model_weights(&upstream));
+
+        let d_flat = compute_verified_upstream_model_digest(&[
+            (
+                "config.json",
+                flat_files.config_json.as_deref().expect("cfg"),
+            ),
+            (
+                "head.safetensors",
+                flat_files.head_safetensors.as_deref().expect("head"),
+            ),
+            (
+                "model.safetensors",
+                flat_files.model_safetensors.as_deref().expect("model"),
+            ),
+            (
+                "tokenizer.json",
+                flat_files.tokenizer_json.as_deref().expect("tok"),
+            ),
+        ])
+        .expect("flat digest");
+        let d_up = compute_verified_upstream_model_digest(&[
+            ("config.json", up_files.config_json.as_deref().expect("cfg")),
+            (
+                "head.safetensors",
+                up_files.head_safetensors.as_deref().expect("head"),
+            ),
+            (
+                "model.safetensors",
+                up_files.model_safetensors.as_deref().expect("model"),
+            ),
+            (
+                "tokenizer.json",
+                up_files.tokenizer_json.as_deref().expect("tok"),
+            ),
+        ])
+        .expect("upstream digest");
+        assert_eq!(d_flat, d_up);
+        assert!(d_flat.starts_with("sha256:"));
     }
 
     #[test]
