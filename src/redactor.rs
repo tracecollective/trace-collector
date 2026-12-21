@@ -10,6 +10,7 @@
 use crate::detector::{PiiDetector, Span, SpanLabel, apply_spans, merge_spans};
 use crate::discover::{Harness, detect_harness_from_value};
 use crate::error::CollectorError;
+use crate::privacy::{Assessment, Policy};
 use crate::provenance::AllowRoots;
 use crate::trace_rules;
 use clap::ValueEnum;
@@ -268,6 +269,34 @@ pub fn redact_jsonl(
     detector: &dyn PiiDetector,
     opts: RedactOptions,
 ) -> Result<RedactedTrace, CollectorError> {
+    let (trace, _) = assess_jsonl(
+        raw_jsonl,
+        source_path,
+        allow_roots,
+        detector,
+        opts,
+        &Policy::default(),
+        None,
+    )?;
+    trace.ok_or_else(|| CollectorError::SafetyBlock {
+        code: "privacy_review_required",
+        message: "Optional privacy warnings require a decision.".into(),
+        hint: "Run assess to inspect the private summary.".into(),
+    })
+}
+
+/// Apply the same policy for preflight and packaging. Unresolved warnings never
+/// return a packagable trace. Final secret scanning remains a packaging gate.
+pub fn assess_jsonl(
+    raw_jsonl: &str,
+    source_path: &Path,
+    allow_roots: &AllowRoots,
+    detector: &dyn PiiDetector,
+    opts: RedactOptions,
+    policy: &Policy,
+    accepted: Option<&str>,
+) -> Result<(Option<RedactedTrace>, Assessment), CollectorError> {
+    let mut assessment = Assessment::default();
     let ValidatedSource {
         mut records,
         harness,
@@ -286,6 +315,8 @@ pub fn redact_jsonl(
     // numeric PII scalars, per-session ID pseudonymization, and recursive nested JSON-in-string decoding).
     for (rec_idx, record) in records.iter_mut().enumerate() {
         let mut ctx = WalkContext {
+            policy,
+            assessment: &mut assessment,
             rec_idx,
             allow_roots,
             session_cwd: session_cwd.as_deref(),
@@ -359,9 +390,11 @@ pub fn redact_jsonl(
         if let Some(key_label) = leaf.sensitive_key_label
             && !leaf.text.trim().is_empty()
             && !looks_like_reference(leaf.text.trim())
-            && !combined
-                .iter()
-                .any(|s| s.start == 0 && s.end == leaf.text.len())
+            && !combined.iter().any(|s| {
+                s.start == 0
+                    && s.end == leaf.text.len()
+                    && (!key_label.is_secret() || s.label.is_secret())
+            })
         {
             if key_label.is_secret() {
                 combined.push(Span::locked_secret(0, leaf.text.len(), key_label));
@@ -378,12 +411,31 @@ pub fn redact_jsonl(
             }
         }
         // Re-apply veto respecting locked=true so locked credentials can never be dropped.
-        let final_spans = merge_spans(trace_rules::apply_veto(combined, &leaf.text));
-        if final_spans.is_empty() {
+        let mut final_spans = merge_spans(trace_rules::apply_veto(combined, &leaf.text));
+        let omit = assessment.context(policy, leaf.rec_idx, &leaf.atif_pointer, &leaf.text);
+        final_spans.retain(|span| {
+            assessment.span(
+                policy,
+                span.label,
+                leaf.rec_idx,
+                &leaf.atif_pointer,
+                span.start..span.end,
+                omit,
+            )
+        });
+        if !omit && final_spans.is_empty() {
             continue;
         }
 
-        let redacted = apply_spans(&leaf.text, &final_spans);
+        let redacted = if omit {
+            omit_context(
+                &mut omissions,
+                &mut per_record_modifications[leaf.rec_idx],
+                &leaf.atif_pointer,
+            )
+        } else {
+            apply_spans(&leaf.text, &final_spans)
+        };
         match leaf.target {
             LeafTarget::Record(r_idx) => {
                 if let Some(slot) = records[r_idx].pointer_mut(&leaf.pointer) {
@@ -398,6 +450,9 @@ pub fn redact_jsonl(
             }
         }
 
+        if omit {
+            continue;
+        }
         for span in &final_spans {
             *omissions
                 .entry(span.label.omission_category().to_owned())
@@ -441,7 +496,7 @@ pub fn redact_jsonl(
         }
     }
 
-    Ok(RedactedTrace {
+    let trace = RedactedTrace {
         harness,
         records,
         per_record_modifications,
@@ -451,10 +506,32 @@ pub fn redact_jsonl(
         detector_name: detector.name(),
         verified_model_revision: detector.verified_model_revision(),
         scanned_string_leaves: leaves.len(),
-    })
+    };
+    assessment.finish(policy, raw_jsonl, &trace, accepted)?;
+    Ok(((!assessment.pending()).then_some(trace), assessment))
+}
+
+fn omit_context(
+    omissions: &mut BTreeMap<String, usize>,
+    modifications: &mut BTreeMap<String, FieldModification>,
+    pointer: &str,
+) -> String {
+    *omissions.entry("private_context".to_owned()).or_default() += 1;
+    modifications.insert(
+        pointer.to_owned(),
+        FieldModification {
+            strategy: "omitted",
+            reason: "policy",
+            code: "PRIVATE_CONTEXT".into(),
+            count: 1,
+        },
+    );
+    "[OMITTED:private_context]".into()
 }
 
 struct WalkContext<'a> {
+    assessment: &'a mut Assessment,
+    policy: &'a Policy,
     rec_idx: usize,
     allow_roots: &'a AllowRoots,
     session_cwd: Option<&'a Path>,
@@ -602,7 +679,10 @@ fn walk_collect(
                 *s = pseudonymize_source_id(ctx.session_id_salt, s);
                 return true;
             }
-            if is_structural_metadata_key(key_name) && is_safe_metadata_identifier(s) {
+            if is_structural_metadata_key(key_name)
+                && is_safe_metadata_identifier(s)
+                && !ctx.policy.matches_term(s)
+            {
                 return false;
             }
 
@@ -671,15 +751,28 @@ fn walk_collect(
         Value::Number(num) => {
             // Gate 1: Numeric PII scalars (e.g., `"phone": 15551234567`, `"ssn": 123456789`)
             // are replaced with valid typed JSON string placeholders without breaking JSON syntax.
+            let digits = num.to_string();
+            let omit = ctx
+                .assessment
+                .context(ctx.policy, ctx.rec_idx, atif_pointer, &digits);
             if let Some(label) = key_name.and_then(sensitive_key_label) {
-                let digits = num.to_string();
                 let should_redact = match label {
                     SpanLabel::Phone => digits.len() >= 10,
                     SpanLabel::GovId | SpanLabel::Financial => digits.len() >= 9,
                     _ if label.is_secret() => digits.len() >= 4,
                     _ => false,
                 };
-                if should_redact {
+                if should_redact
+                    && ctx.assessment.span(
+                        ctx.policy,
+                        label,
+                        ctx.rec_idx,
+                        atif_pointer,
+                        0..digits.len(),
+                        omit,
+                    )
+                    && !omit
+                {
                     *val = Value::String(label.placeholder().to_owned());
                     mutated = true;
                     *ctx.omissions
@@ -695,6 +788,10 @@ fn walk_collect(
                         },
                     );
                 }
+            }
+            if omit {
+                *val = Value::String(omit_context(ctx.omissions, ctx.modifications, atif_pointer));
+                mutated = true;
             }
         }
         Value::Null | Value::Bool(_) => {}

@@ -18,6 +18,8 @@ pub enum ExplainTopic {
 #[derive(Debug, Clone, Serialize)]
 pub struct ExplainDoc {
     pub topic: ExplainTopic,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<serde_json::Value>,
     pub title: &'static str,
     pub summary: &'static str,
     pub points: Vec<&'static str>,
@@ -29,6 +31,7 @@ pub fn get_explain(topic: ExplainTopic) -> ExplainDoc {
     match topic {
         ExplainTopic::Overview => ExplainDoc {
             topic,
+            policy: None,
             title: "Trace Collector — Overview",
             summary: "Offline-first CLI for coding-agent trace privacy redaction, masked review, ATIF v2.0 export, and direct Hugging Face sharing.",
             points: vec![
@@ -36,11 +39,12 @@ pub fn get_explain(topic: ExplainTopic) -> ExplainDoc {
                 "2. Retroactive & local-first: no background hooks, no always-on daemon, no automatic uploads.",
                 "3. Offline redaction: runs in-process eg2cpu INT8-G64 (nekomimi-llc/egemma-pii-secrets) + deterministic rules + mandatory fail-closed Gitleaks (+ optional TruffleHog).",
                 "4. Works 100% locally today: emits BagIt-inspired envelope-v1 (.tc.tar.zst), ATIF v2.0 (.atif.jsonl), masked review TUI, and direct Hugging Face upload (--target hf).",
-                "5. Start with `trace-collector doctor --json`, then `discover --allow-root <dir> --json`, then `prepare --atif`, `review`, and `submit --target hf`.",
+                "5. Start with `trace-collector doctor --json`, then `discover --allow-root <dir> --json`, `assess --source FILE --allow-root DIR --json`, then `prepare --atif`, `review`, and `submit --target hf`.",
             ],
         },
         ExplainTopic::Safety => ExplainDoc {
             topic,
+            policy: None,
             title: "Safety Gates & Fail-Closed Guarantees",
             summary: "Every outbound artifact must pass structural redaction and final-byte Gitleaks before atomic materialization.",
             points: vec![
@@ -53,6 +57,7 @@ pub fn get_explain(topic: ExplainTopic) -> ExplainDoc {
         },
         ExplainTopic::Targets => ExplainDoc {
             topic,
+            policy: None,
             title: "Output Formats & Delivery Targets",
             summary: "Native-primary archival packaging, ATIF v2.0 export, and direct Hugging Face sharing (hosted Trace Collective archive coming soon).",
             points: vec![
@@ -65,9 +70,22 @@ pub fn get_explain(topic: ExplainTopic) -> ExplainDoc {
         },
         ExplainTopic::Privacy => ExplainDoc {
             topic,
+            policy: Some(serde_json::json!({
+                "schema": "privacy-assessment/v1",
+                "labels": crate::privacy::configurable_labels(),
+                "actions": ["redact","warn"],
+                "locked": ["credentials", "allow_roots", "ignored_file_hold", "workspace_path", "gitleaks"],
+                "example": {"rules":{"personal":"redact","company":"warn","customer":"redact"},"personal_terms":[],"company_terms":[],"customer_terms":[]},
+                "defaults": {"all":"redact", "COMPANY_CONTEXT":"warn"},
+                "precedence": ["cli_label","cli_group","file_label","file_group","default"],
+                "on_warning":"Ask the donor whether to redact the warning labels or skip. Never accept warnings or authorize sharing on their behalf."
+            })),
             title: "Privacy Model, Redaction & Opaque Ciphertext",
             summary: "Syntax-preserving structural redaction with coarse public omission markers.",
             points: vec![
+                "Run assess --source FILE --allow-root DIR --json before prepare. No artifact is created. A final scan still runs at packaging.",
+                "Use --privacy-policy FILE, --redact personal,customer or --warn company. A warning pauses preparation before output. Ask the donor to redact or skip.",
+                "Context rules cover selected field names, internal business phrases, ticket references and private terms. They can miss confidential content.",
                 "Codec-aware traversal: parses JSONL structurally so redacted output is always 100% valid JSON.",
                 "Opaque ciphertext (--opaque-ciphertext omit|retain): `omit` (default) replaces encrypted reasoning blobs with [OMITTED:opaque_ciphertext]; `retain` preserves ciphertext verbatim without corrupting it with neural PII scans.",
                 "Coarse public omissions: envelope.json records only {category, count} (never filenames, regexes, or raw values).",
@@ -126,6 +144,7 @@ pub fn capabilities() -> Capabilities {
             "explain",
             "capabilities",
             "discover",
+            "assess",
             "prepare",
             "submit",
             "workspace",

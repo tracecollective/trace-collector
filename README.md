@@ -28,6 +28,14 @@ Requires Rust 1.89+ and `gitleaks` on `PATH` (or `TC_GITLEAKS_BIN`):
 cargo build --release
 ```
 
+## Agent-assisted privacy review
+
+Run `trace-collector assess --source ./session.jsonl --allow-root ./project --json`
+to get a local summary without printing trace text or producing an archive.
+Agents can ask about unresolved warnings in plain language. Use
+`trace-collector explain privacy --json` to discover the labels and
+[the agent guide](docs/agent-privacy.md) for policy files, decisions and limits.
+
 ## Quick Start
 
 ```bash

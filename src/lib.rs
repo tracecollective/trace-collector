@@ -18,6 +18,7 @@ pub mod gitleaks;
 pub mod harnesses;
 pub mod http_transport;
 pub mod manifest;
+pub mod privacy;
 pub mod provenance;
 pub mod redactor;
 pub mod review_tui;

@@ -95,6 +95,40 @@ held = [
 (w / "held.jsonl").write_text("".join(json.dumps(r) + "\n" for r in held))
 PY
 
+# Check the machine-readable donor decision path on the actual packaged CLI.
+python3 - "${BIN}" "${WORK}" "${MODEL_DIR}" <<'PY'
+import json, pathlib, subprocess, sys
+binary, work, model = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
+source = work / "assessment.jsonl"
+out = work / "assessment-out"
+record = {
+    "type": "user", "cwd": str(work), "sessionId": "example-session",
+    "message": {"role": "user", "content": "Our internal forecast for the next quarter is 17%."},
+    "internal_host": "build.example.internal", "tenant_id": "example-tenant-104",
+    "tool": {"arguments": json.dumps({"ticket_id": "CASE-5340"})},
+}
+source.write_text(json.dumps(record) + "\n")
+def run(command, *options, code):
+    result = subprocess.run([binary, command, "--source", source, "--allow-root", work,
+                             "--model-dir", model, "--json", *options],
+                            cwd=work, capture_output=True, text=True)
+    assert result.returncode == code, (command, result.returncode)
+    return json.loads(result.stdout)
+
+report = run("assess", code=2)
+assert report["status"] == "needs_decision" and report["warning_labels"] == ["COMPANY_CONTEXT"]
+assert report["findings"]["CUSTOMER_FIELD"]["count"] == 2
+assert not report["artifact_created"] and not report["sharing_authorized"]
+assert run("prepare", "--out", out, code=2) == report and not out.exists()
+result = run("prepare", "--redact", "company", "--out", out, code=0)
+assert result["privacy"]["final_gitleaks"] == "passed"
+archive = subprocess.check_output(["tar", "--zstd", "-xOf", result["archive_path"]])
+for value in ("17%", "build.example.internal", "example-tenant-104", "CASE-5340", "internal forecast"):
+    assert value not in json.dumps(report) and value.encode() not in archive
+assert b"privacy-assessment/v1" not in archive and b"review_id" not in archive
+print("[smoke] private assessment, warning hold and final context omissions PASS")
+PY
+
 # 3a. Quickstart prepare -> review ./prepared -> submit --dry-run
 PREP_JSON="$(cd "${WORK}" && "${BIN}" prepare --source "${WORK}/normal.jsonl" --allow-root "${WORK}" --out "${WORK}/prepared" --model-dir "${MODEL_DIR}" --atif --json)"
 ARCHIVE_PATH="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["archive_path"])' "${PREP_JSON}")"

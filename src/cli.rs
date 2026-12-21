@@ -41,6 +41,42 @@ pub struct Cli {
     pub command: Command,
 }
 
+/// Selection and policy must have identical semantics in preflight and preparation.
+#[derive(Debug, clap::Args)]
+pub struct TraceInput {
+    /// Input JSONL trace file (Claude Code, Codex, Pi, Antigravity) or SQLite DB (Hermes, OpenCode).
+    #[arg(long)]
+    pub source: PathBuf,
+
+    /// Allowed project root directory (repeatable; strictly enforced).
+    #[arg(long = "allow-root", required = true)]
+    pub allow_roots: Vec<PathBuf>,
+
+    /// Explicit session ID (required for Hermes/OpenCode SQLite sources; optional for JSONL).
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Handling of encrypted reasoning / opaque ciphertext blobs (`omit` or `retain`).
+    #[arg(long, value_enum, default_value_t = OpaqueCiphertextPolicy::Omit)]
+    pub opaque_ciphertext: OpaqueCiphertextPolicy,
+
+    /// Explicit path to `nekomimi-llc/egemma-pii-secrets` weights directory.
+    #[arg(long, env = "TC_MODEL_DIR")]
+    pub model_dir: Option<PathBuf>,
+
+    /// Trusted local policy JSON. Never auto-loaded from a repository or trace.
+    #[arg(long, env = "TC_PRIVACY_POLICY", hide_env_values = true)]
+    pub privacy_policy: Option<PathBuf>,
+
+    /// Auto-redact groups (personal, company, customer) or labels from explain privacy --json.
+    #[arg(long, value_delimiter = ',')]
+    pub redact: Vec<String>,
+
+    /// Pause for a decision on these groups or labels. Secrets and exclusions stay mandatory.
+    #[arg(long, value_delimiter = ',')]
+    pub warn: Vec<String>,
+}
+
 /// Top-level subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -108,31 +144,31 @@ pub enum Command {
         json: bool,
     },
 
+    /// Preflight a single session locally. No trace text, artifact, upload or final scan.
+    Assess {
+        #[command(flatten)]
+        input: TraceInput,
+        /// Emit a bounded privacy-assessment/v1 summary for agents.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Redact, verify with mandatory Gitleaks (+ optional standard TruffleHog), and package into envelope-v1 (.tc.tar.zst).
     Prepare {
-        /// Input JSONL trace file (Claude Code, Codex, Pi, Antigravity) or SQLite DB (Hermes, OpenCode).
-        #[arg(long)]
-        source: PathBuf,
+        #[command(flatten)]
+        input: TraceInput,
 
-        /// Allowed project root directory (repeatable; strictly enforced).
-        #[arg(long = "allow-root", required = true)]
-        allow_roots: Vec<PathBuf>,
+        /// Keep only the optional warnings from this exact assessment after explicit donor review.
+        #[arg(long, value_name = "REVIEW_ID")]
+        keep_reviewed: Option<String>,
 
         /// Destination directory for atomic artifact materialization.
         #[arg(long)]
         out: PathBuf,
 
-        /// Explicit session ID (required for Hermes/OpenCode SQLite sources; optional for JSONL).
-        #[arg(long)]
-        session: Option<String>,
-
         /// Optional local workspace directory to record incremental session state (`workspace-state/v1`).
         #[arg(long)]
         workspace: Option<PathBuf>,
-
-        /// Handling of encrypted reasoning / opaque ciphertext blobs (`omit` or `retain`).
-        #[arg(long, value_enum, default_value_t = OpaqueCiphertextPolicy::Omit)]
-        opaque_ciphertext: OpaqueCiphertextPolicy,
 
         /// Credential scanning profile (`core` = mandatory Gitleaks; `standard` = Gitleaks + pinned TruffleHog).
         #[arg(long, value_enum, default_value_t = CredentialProfile::Core)]
@@ -141,10 +177,6 @@ pub enum Command {
         /// Also emit an ATIF v2.0 `.atif.jsonl` derivative with `modified_fields` metadata.
         #[arg(long)]
         atif: bool,
-
-        /// Explicit path to `nekomimi-llc/egemma-pii-secrets` weights directory.
-        #[arg(long, env = "TC_MODEL_DIR")]
-        model_dir: Option<PathBuf>,
 
         /// Emit machine-readable JSON summary to stdout.
         #[arg(long)]

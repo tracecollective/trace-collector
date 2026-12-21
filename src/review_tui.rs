@@ -227,6 +227,8 @@ pub struct ReviewJson {
     pub gitleaks_held: bool,
     pub hold_reasons: Vec<String>,
     pub amber_warnings: Vec<String>,
+    /// Prepared markers are untrusted display hints, never scanner evidence.
+    pub finding_counts_source: &'static str,
     pub finding_counts: BTreeMap<String, usize>,
     pub omission_counts: BTreeMap<String, usize>,
     pub masked: bool,
@@ -558,6 +560,24 @@ impl ReviewSession {
             })
             .collect();
 
+        let mut finding_counts = self.finding_counts.clone();
+        let finding_counts_source = if finding_counts.is_empty() {
+            for marker in self.events.iter().flat_map(|event| &event.redactions) {
+                if let Some(code) = marker
+                    .strip_prefix("[REDACTED:")
+                    .and_then(|s| s.strip_suffix(']'))
+                    && crate::detector::EGEMMA_LABELS
+                        .iter()
+                        .any(|l| l.as_code() == code)
+                {
+                    *finding_counts.entry(code.to_owned()).or_default() += 1;
+                }
+            }
+            "prepared_markers"
+        } else {
+            "local_report"
+        };
+
         ReviewJson {
             title: self.title.clone(),
             agent: self.agent.clone(),
@@ -569,7 +589,8 @@ impl ReviewSession {
             gitleaks_held: self.gitleaks_held,
             hold_reasons: self.hold_reasons.clone(),
             amber_warnings: self.amber_callouts(),
-            finding_counts: self.finding_counts.clone(),
+            finding_counts_source,
+            finding_counts,
             omission_counts: self.omission_counts.clone(),
             masked: !self.reveal,
             filter: self.filter_mode,
@@ -1213,11 +1234,10 @@ fn parse_events_from_prepared(
             .and_then(Value::as_str)
             .map(str::to_owned);
         let content = extract_display_content(&parsed, trimmed);
-        let mut redactions = find_matches(red_re, &content);
-        if let Some(t) = &tool_name {
-            redactions.extend(find_matches(red_re, t));
-        }
-        let omissions = find_matches(omit_re, &content);
+        // The preview selects one display field. Include markers in sibling
+        // metadata and nested tool arguments too, without displaying their values.
+        let redactions = find_matches(red_re, trimmed);
+        let omissions = find_matches(omit_re, trimmed);
 
         events.push(ReviewEvent {
             index: idx,

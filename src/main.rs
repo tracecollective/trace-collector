@@ -2,13 +2,13 @@
 
 use clap::Parser;
 use serde_json::json;
-use std::collections::BTreeMap;
+
 use std::env;
 use std::fs;
 use std::io::IsTerminal;
 use std::process::ExitCode as StdExitCode;
 use std::sync::Arc;
-use trace_collector::cli::{Cli, Command, WorkspaceCommand};
+use trace_collector::cli::{Cli, Command, TraceInput, WorkspaceCommand};
 use trace_collector::detector::{Eg2CpuDetector, resolve_model_dir};
 use trace_collector::discover::{DiscoverOptions, discover_sessions, format_discovery_table};
 use trace_collector::doctor::{format_human_table, run_doctor};
@@ -18,8 +18,9 @@ use trace_collector::explain::{capabilities, format_explain, get_explain};
 use trace_collector::harnesses::hermes::{extract_hermes_session_jsonl, is_sqlite_source};
 use trace_collector::harnesses::opencode::{extract_opencode_session_jsonl, is_opencode_sqlite_db};
 use trace_collector::http_transport::{HttpTransport, ReqwestTransport, read_private_token_file};
+use trace_collector::privacy::{Assessment, Policy};
 use trace_collector::provenance::AllowRoots;
-use trace_collector::redactor::{RedactOptions, redact_jsonl};
+use trace_collector::redactor::{RedactOptions, RedactedTrace, assess_jsonl};
 use trace_collector::review_tui::{ColorMode, ReviewOutputMode, load_review_target, run_review};
 use trace_collector::submit::{
     HfSubmitTarget, SubmitMode, SubmitRequest, TargetSelection, TcSubmitTarget, execute_submit,
@@ -54,6 +55,73 @@ fn should_use_color(no_color_flag: bool) -> ColorMode {
     } else {
         ColorMode::Ansi
     }
+}
+
+fn assess_source(
+    input: &TraceInput,
+    keep_reviewed: Option<&str>,
+) -> Result<(AllowRoots, Option<RedactedTrace>, Assessment), CollectorError> {
+    let TraceInput {
+        source,
+        allow_roots,
+        session,
+        opaque_ciphertext,
+        model_dir,
+        privacy_policy,
+        redact,
+        warn,
+    } = input;
+    let policy = Policy::load(privacy_policy.as_deref(), redact, warn)?;
+    let roots = AllowRoots::try_new(allow_roots)?;
+    let raw_jsonl = if is_sqlite_source(source) {
+        let sid = session.as_deref().unwrap_or("");
+        if is_opencode_sqlite_db(source) {
+            extract_opencode_session_jsonl(source, sid, &roots)?
+        } else {
+            extract_hermes_session_jsonl(source, sid, &roots)?
+        }
+    } else {
+        fs::read_to_string(source).map_err(|e| CollectorError::io(source, e))?
+    };
+
+    // Enforce `--allow-root` across every explicit workspace path BEFORE
+    // resolving/loading heavy neural model weights so out-of-root inputs
+    // fail closed immediately with exit 2 and zero side effects.
+    trace_collector::redactor::validate_jsonl_allow_roots(&raw_jsonl, source, &roots)?;
+
+    let resolved_model_dir = resolve_model_dir(model_dir.as_deref()).ok_or_else(|| {
+        CollectorError::Environment {
+            message: "egemma-pii-secrets model weights not found".to_owned(),
+            hint: "pass --model-dir <dir> or set TC_MODEL_DIR (run `trace-collector doctor` to inspect)".to_owned(),
+        }
+    })?;
+    let detector = Eg2CpuDetector::load(&resolved_model_dir)?;
+
+    let (trace, report) = assess_jsonl(
+        &raw_jsonl,
+        source,
+        &roots,
+        &detector,
+        RedactOptions {
+            opaque_ciphertext: *opaque_ciphertext,
+        },
+        &policy,
+        keep_reviewed,
+    )?;
+    Ok((roots, trace, report))
+}
+
+fn print_assessment(report: &Assessment, json: bool) -> Result<ExitCode, CollectorError> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report.report(false))?);
+    } else {
+        print!("{}", report.describe());
+    }
+    Ok(if report.pending() || report.ignored_file_hold() {
+        ExitCode::SafetyBlock
+    } else {
+        ExitCode::Success
+    })
 }
 
 fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
@@ -113,51 +181,44 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             }
             Ok(ExitCode::Success)
         }
+        Command::Assess { input, json } => {
+            // No source-controlled diagnostics on an agent's preflight channel.
+            match assess_source(&input, None) {
+                Ok((_, _, report)) => print_assessment(&report, json),
+                Err(err) if json => {
+                    let code = match &err {
+                        CollectorError::SafetyBlock { code, .. } => *code,
+                        CollectorError::InvalidInput { .. } | CollectorError::Json(_) => {
+                            "invalid_input_or_policy"
+                        }
+                        CollectorError::Io { .. } => "input_unavailable",
+                        _ => "detector_unavailable",
+                    };
+                    println!(
+                        "{}",
+                        json!({"schema":"privacy-assessment/v1","status":"error","code":code,"exit_code":err.exit_code().as_u8(),"next_action":"stop","artifact_created":false})
+                    );
+                    Ok(err.exit_code())
+                }
+                Err(err) => Err(err),
+            }
+        }
         Command::Prepare {
-            source,
-            allow_roots,
+            input,
+            keep_reviewed,
             out,
-            session,
             workspace,
-            opaque_ciphertext,
             credential_profile,
             atif,
-            model_dir,
             json,
         } => {
-            let roots = AllowRoots::try_new(&allow_roots)?;
-            let raw_jsonl = if is_sqlite_source(&source) {
-                let sid = session.as_deref().unwrap_or("");
-                if is_opencode_sqlite_db(&source) {
-                    extract_opencode_session_jsonl(&source, sid, &roots)?
-                } else {
-                    extract_hermes_session_jsonl(&source, sid, &roots)?
-                }
-            } else {
-                fs::read_to_string(&source).map_err(|e| CollectorError::io(&source, e))?
+            let (roots, trace, assessment) = assess_source(&input, keep_reviewed.as_deref())?;
+            let Some(redacted) = trace else {
+                return print_assessment(&assessment, json);
             };
-
-            // Enforce `--allow-root` across every explicit workspace path BEFORE
-            // resolving/loading heavy neural model weights so out-of-root inputs
-            // fail closed immediately with exit 2 and zero side effects.
-            trace_collector::redactor::validate_jsonl_allow_roots(&raw_jsonl, &source, &roots)?;
-
-            let resolved_model_dir = resolve_model_dir(model_dir.as_deref()).ok_or_else(|| {
-                CollectorError::Environment {
-                    message: "egemma-pii-secrets model weights not found".to_owned(),
-                    hint: "pass --model-dir <dir> or set TC_MODEL_DIR (run `trace-collector doctor` to inspect)".to_owned(),
-                }
-            })?;
-            let detector = Eg2CpuDetector::load(&resolved_model_dir)?;
-
-            let redacted = redact_jsonl(
-                &raw_jsonl,
-                &source,
-                &roots,
-                &detector,
-                RedactOptions { opaque_ciphertext },
-            )?;
-
+            let TraceInput {
+                source, session, ..
+            } = input;
             let package_res = package_envelope_v1(
                 &redacted,
                 &out,
@@ -193,7 +254,7 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                                 archive_sha256: Some(&res.archive_sha256),
                                 event_count: redacted.records.len(),
                                 omission_counts: res.omissions.clone(),
-                                finding_counts: BTreeMap::new(),
+                                finding_counts: assessment.counts(),
                             })?;
                         } else {
                             ws.record_prepared(RecordPreparedInput {
@@ -205,7 +266,7 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                                 archive_sha256: Some(&res.archive_sha256),
                                 event_count: redacted.records.len(),
                                 omission_counts: res.omissions.clone(),
-                                finding_counts: BTreeMap::new(),
+                                finding_counts: assessment.counts(),
                                 project: project_root,
                             })?;
                         }
@@ -228,7 +289,7 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                             archive_sha256: None,
                             event_count: redacted.records.len(),
                             omission_counts: redacted.omissions.clone(),
-                            finding_counts: BTreeMap::new(),
+                            finding_counts: assessment.counts(),
                         });
                     }
                     Err(_) => {}
@@ -238,8 +299,11 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             let result = package_res?;
 
             if json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
+                let mut summary = serde_json::to_value(&result)?;
+                summary["privacy"] = assessment.report(true);
+                println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
+                print!("{}", assessment.describe());
                 println!("Prepared envelope-v1: {}", result.envelope_id);
                 println!(
                     "  Archive:     {} ({} bytes)",
