@@ -589,6 +589,9 @@ fn map_role_to_atif_source(role: &str) -> &'static str {
 }
 
 pub(crate) fn infer_role(rec: &Value) -> String {
+    if is_injected_context(rec) {
+        return "system".to_owned();
+    }
     for ptr in ["/role", "/message/role", "/payload/role", "/data/role"] {
         if let Some(r) = rec.pointer(ptr).and_then(Value::as_str) {
             return normalize_role(r);
@@ -611,6 +614,8 @@ pub(crate) fn infer_role(rec: &Value) -> String {
             "system"
             | "session_meta"
             | "turn_context"
+            | "world_state"
+            | "token_usage_record"
             | "session"
             | "hermes_session"
             | "opencode_session"
@@ -623,6 +628,27 @@ pub(crate) fn infer_role(rec: &Value) -> String {
         .to_owned();
     }
     "unknown".to_owned()
+}
+
+/// Text the harness put in the conversation under the `user` role. Nobody typed it.
+fn is_injected_context(rec: &Value) -> bool {
+    if rec.get("type").and_then(Value::as_str) == Some("api-request-blob")
+        || rec.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    // Codex sends project instructions and the environment as their own `user` message.
+    rec.pointer("/payload/content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            !blocks.is_empty()
+                && blocks.iter().all(|b| {
+                    b.get("text").and_then(Value::as_str).is_some_and(|t| {
+                        t.starts_with("# AGENTS.md instructions")
+                            || t.starts_with("<environment_context>")
+                    })
+                })
+        })
 }
 
 fn normalize_role(role: &str) -> String {
@@ -1059,6 +1085,39 @@ mod tests {
         assert_eq!(actions[1]["errored"], false);
         assert!(actions[2].get("errored").is_none());
         assert!(head.contains("\"unlinked_tool_errors\":1"), "{head}");
+    }
+
+    #[test]
+    fn atif_export_does_not_credit_injected_context_to_the_user() {
+        let codex = |texts: &[&str]| {
+            let blocks: Vec<Value> = texts
+                .iter()
+                .map(|t| serde_json::json!({"type": "input_text", "text": t}))
+                .collect();
+            serde_json::json!({"type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": blocks}})
+        };
+        let (_, steps) = export_steps(&[
+            codex(&[
+                "# AGENTS.md instructions for repo",
+                "<environment_context>x",
+            ]),
+            codex(&["Fix it"]),
+            codex(&["<environment_context>x", "typed text"]),
+            serde_json::json!({"type": "world_state", "payload": {}}),
+            serde_json::json!({"type": "api-request-blob",
+                "message": {"role": "user", "content": [{"type": "text", "text": "reminder"}]}}),
+            serde_json::json!({"type": "user", "isCompactSummary": true,
+                "message": {"role": "user", "content": "Summary so far"}}),
+        ]);
+        let sources: Vec<&str> = steps
+            .iter()
+            .filter_map(|s| s["step"]["source"].as_str())
+            .collect();
+        assert_eq!(
+            sources,
+            ["system", "user", "user", "system", "system", "system"]
+        );
     }
 
     #[test]

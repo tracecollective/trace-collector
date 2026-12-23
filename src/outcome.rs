@@ -158,6 +158,10 @@ pub(crate) fn tool_block_errored(block: &Value) -> Option<bool> {
 /// Counted facts about one session. Contains no session text.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SessionSignals {
+    /// Who the session belongs to: `main`, `subagent`, or `automatic_review` (an approval
+    /// check the harness ran on its own). Absent when the harness did not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<&'static str>,
     /// Messages from the person, without tool results or harness-injected records.
     pub user_turns: usize,
     pub tool_calls: usize,
@@ -172,6 +176,24 @@ pub struct SessionSignals {
     pub last_stop_reason: Option<&'static str>,
 }
 
+/// Read who started the session from the records that say so.
+fn session_origin(rec: &Value) -> Option<&'static str> {
+    if let Some(side) = rec.get("isSidechain").and_then(Value::as_bool) {
+        return Some(if side { "subagent" } else { "main" });
+    }
+    if rec.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    let source = rec.pointer("/payload/source")?;
+    match source.get("subagent") {
+        Some(sub) if sub.get("other").and_then(Value::as_str) == Some("guardian") => {
+            Some("automatic_review")
+        }
+        Some(_) => Some("subagent"),
+        None => source.is_string().then_some("main"),
+    }
+}
+
 /// Folds native records into [`SessionSignals`].
 #[derive(Debug, Default)]
 pub struct SignalCounter {
@@ -181,6 +203,8 @@ pub struct SignalCounter {
 
 impl SignalCounter {
     pub fn add(&mut self, rec: &Value) {
+        // The first record that says wins: a forked session repeats its parent's records.
+        self.signals.origin = self.signals.origin.or_else(|| session_origin(rec));
         let flag = |k: &str| rec.get(k).and_then(Value::as_bool) == Some(true);
         if flag("isMeta") || flag("isSidechain") {
             return;
@@ -360,6 +384,7 @@ mod tests {
         assert_eq!(
             s,
             SessionSignals {
+                origin: None,
                 user_turns: 2,
                 tool_calls: 2,
                 tool_results_with_status: 2,
@@ -368,6 +393,41 @@ mod tests {
                 last_stop_reason: Some("max_tokens"),
             }
         );
+    }
+
+    #[test]
+    fn session_origin_separates_people_subagents_and_automatic_reviews() {
+        for (rec, want) in [
+            (json!({"source": "cli"}), Some("main")),
+            (
+                json!({"source": {"subagent": {"other": "guardian"}}}),
+                Some("automatic_review"),
+            ),
+            (
+                json!({"source": {"subagent": {"thread_spawn": {"depth": 1}}}}),
+                Some("subagent"),
+            ),
+            (json!({}), None),
+        ] {
+            let got = count(&[
+                json!({"type": "session_meta", "payload": rec}),
+                json!({"type": "session_meta", "payload": {"source": want.map(|_| "cli")}}),
+            ]);
+            assert_eq!(got.origin, want, "{rec}");
+        }
+        let side = |v: bool| json!({"type": "assistant", "isSidechain": v});
+        assert_eq!(count(&[side(true)]).origin, Some("subagent"));
+        assert_eq!(count(&[side(false)]).origin, Some("main"));
+    }
+
+    #[test]
+    fn injected_codex_context_is_not_a_user_turn() {
+        let item = |text: &str| {
+            json!({"type": "response_item", "payload": {"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": text}]}})
+        };
+        let s = count(&[item("<environment_context>"), item("Fix it")]);
+        assert_eq!(s.user_turns, 1);
     }
 
     #[test]

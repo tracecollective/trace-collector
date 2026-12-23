@@ -47,7 +47,7 @@ trace-collector explain overview
 
 # 3. Discover sessions strictly inside an allowed project root
 trace-collector discover --allow-root /path/to/project --json
-# Add --signals to also count user turns, tool errors and the last stop reason per session
+# Add --signals to also show who started each session, user turns, tool errors and the last stop reason per session
 
 # 4. Prepare, redact offline, verify with mandatory Gitleaks, and export envelope-v1 + ATIF v2.0
 trace-collector prepare \
@@ -82,7 +82,7 @@ Run `trace-collector doctor --json` to verify both `gitleaks` and the offline mo
 ## Current Capabilities
 
 - **Folder-scoped discovery & provenance:** Strictly enforces `--allow-root` and `.gitignore`/`.tcignore` (best-effort provenance via `ignore`) across Claude Code, Codex, Pi, Hermes SQLite, Antigravity, and OpenCode SQLite sessions.
-- **Outcome signals (`discover --signals`):** Opt-in counts per session: user turns, tool calls, tool errors and the last stop reason. It reads every record of the allowed sessions and prints counts and fixed labels, never text. Harnesses that record no tool status show `unknown`, not zero errors. A stop reason describes how a turn ended, not whether the task succeeded.
+- **Outcome signals (`discover --signals`):** Opt-in facts per session: origin (`main`, `subagent`, or `automatic_review` for approval checks the harness ran itself), user turns, tool calls, tool errors and the last stop reason. It reads every record of the allowed sessions and prints counts and fixed labels, never text. Harnesses that record no tool status show `unknown`, not zero errors. A stop reason describes how a turn ended, not whether the task succeeded.
 - **Offline CPU redaction (`eg2cpu` INT8-G64):** Native in-process `nekomimi-llc/egemma-pii-secrets` inference (supports both flat and upstream `hf download` `encoder/`+`tokenizer/` directory layouts) with optional memory-mapped `FastTokenizer` (`tokenizer.eg2tok`) + linear-time deterministic rules (including recursive Base64 inner scanning, nested JSON-in-string redaction, per-session ID pseudonymization, and repeated-string deduplication).
 - **Mandatory fail-closed Gitleaks (+ optional `standard` TruffleHog):** Scans final uncompressed outbound bytes (`data/*`, `envelope.json`, `manifest-sha256.txt`, `.atif.jsonl`) with `--ignore-gitleaks-allow`, scrubbed `GITLEAKS_CONFIG*` env vars, and strict JSON report validation. Failed or blocked runs delete all temporary artifacts.
 - **Archive-bound review holds & rejections:** Ignored-file holds and per-user rejections bind to the exact `.tc.tar.zst` SHA-256 revision and fail closed on both `submit` and `submit --dry-run` across workspaces until explicitly approved (`workspace approve --archive-sha256 <sha>`). Mandatory Gitleaks holds can never be overridden.

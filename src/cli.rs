@@ -139,8 +139,8 @@ pub enum Command {
         #[arg(long)]
         opencode_db: Option<PathBuf>,
 
-        /// Also count user turns, tool calls, tool errors and the last stop reason of each
-        /// session. Reads every record of the allowed sessions; prints counts, never text.
+        /// Also show who started each session, its user turns, tool calls, tool errors and last
+        /// stop reason. Reads every record of the allowed sessions; prints facts, never text.
         #[arg(long)]
         signals: bool,
 

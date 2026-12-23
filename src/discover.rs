@@ -459,7 +459,8 @@ pub fn format_discovery_table(report: &DiscoveryReport) -> String {
                 format!("{} of {}", x.tool_errors, x.tool_results_with_status)
             };
             out.push_str(&format!(
-                "              user turns {}, tool calls {}, tool errors {errors}, last tool {}, last stop {}\n",
+                "              origin {}, user turns {}, tool calls {}, tool errors {errors}, last tool {}, last stop {}\n",
+                x.origin.unwrap_or("unknown"),
                 x.user_turns,
                 x.tool_calls,
                 match x.last_tool_errored {
