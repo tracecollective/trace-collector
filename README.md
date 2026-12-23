@@ -36,6 +36,13 @@ Agents can ask about unresolved warnings in plain language. Use
 `trace-collector explain privacy --json` to discover the labels and
 [the agent guide](docs/agent-privacy.md) for policy files, decisions and limits.
 
+## Agent Skills
+
+Installable skills live under [`skills/`](skills/) (compatible with `npx skills add tracecollective/trace-collector`):
+
+- **[`trace-collector-setup`](skills/trace-collector-setup/SKILL.md)** — Inventory local coding-agent trace stores and retention defaults (including Claude Code's 30-day `cleanupPeriodDays` auto-pruning), install/verify `trace-collector`, and orient on what's possible.
+- **[`trace-collector-insights`](skills/trace-collector-insights/SKILL.md)** — Triage local project sessions with `discover --signals`, scrub shortlisted traces offline into ATIF v2.0, and surface recurring tool friction and project improvements (or hand scrubbed `.atif.jsonl` exports to downstream ATIF tools such as [TracePress](https://github.com/Ziems/tracepress)).
+
 ## Quick Start
 
 ```bash

@@ -44,7 +44,7 @@ Record each prepared session's `source_session_id -> trajectory_id` mapping from
 
 Handle exit code `2` cleanly:
 - `needs_decision` (for example `COMPANY_CONTEXT`): report `warning_labels` and ask the user whether to pass `--redact <LABELS>` or skip; reserve `--keep-reviewed` for explicit user instruction.
-- Safety blocks (mandatory Gitleaks, `outside_allow_roots`, or other safety rules): these print plain text to stderr with empty stdout even under `--json`. Skip the session and record the exact block reason in coverage limits instead of reading the raw source file.
+- Safety blocks (mandatory Gitleaks, `outside_allow_roots`, or other safety rules): inspect stdout JSON (or stderr on older builds). Skip the session and record the exact block reason in coverage limits instead of reading the raw source file.
 
 **Done when:** every approved shortlisted session has a `.atif.jsonl` file in `<scratch-dir>/out`, the `source_session_id -> trajectory_id` map is recorded, and every skipped or blocked session has an explicit reason.
 
@@ -72,7 +72,7 @@ trace-collector workspace grep "<regex>" --workspace <scratch-dir>/workspace --j
 
 ## 4. Synthesize grounded insights and optional next steps
 
-Read [`references/analysis-lenses.md`](references/analysis-lenses.md) before writing the report to apply the right lenses and coverage rules.
+Read [`references/analysis-lenses.md`](references/analysis-lenses.md) before writing the report to apply the right lenses and coverage rules. When the user wants to scale past ~5–10 sessions or hand scrubbed `.atif.jsonl` exports to a downstream tool such as TracePress, consult [`references/downstream-atif.md`](references/downstream-atif.md).
 
 In your synthesis:
 - Ground every claim in `trajectory_id`, `step_id`, tool names, and counts.
