@@ -703,6 +703,11 @@ fn extract_tool_calls_text(val: &Value, out: &mut Vec<String>) {
 fn extract_block_text(val: &Value, out: &mut Vec<String>) {
     match val {
         Value::String(s) if !s.is_empty() => out.push(s.clone()),
+        Value::Array(items) => {
+            for item in items {
+                extract_block_text(item, out);
+            }
+        }
         Value::Object(map) => {
             for key in [
                 "text",
@@ -1405,5 +1410,191 @@ mod tests {
             "shell_command"
         );
         assert_eq!(oc_steps[2]["step"]["actions"][0]["name"], "grep");
+    }
+
+    #[test]
+    fn codex_block_list_tool_outputs_preserve_order_redactions_and_handle_edge_cases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("codex-blocks");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let trace_path = root.join("rollout-blocks.jsonl");
+        let allow = AllowRoots::try_new(std::slice::from_ref(&root)).expect("allow");
+
+        let tiny_png_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let raw = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": {"cwd": root.display().to_string()}
+            }),
+            // 1. Linked function_call + ordered multi-block function_call_output
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"echo alpha beta\"}",
+                    "call_id": "call-blk-1"
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call-blk-1",
+                    "output": [
+                        {"type": "input_text", "text": "alpha"},
+                        {"type": "input_text", "text": "beta"}
+                    ]
+                }
+            }),
+            // 2. Linked custom_tool_call + multi-block custom_tool_call_output with PII & secret redactions
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "apply_patch",
+                    "input": "*** Begin Patch\n*** End Patch",
+                    "call_id": "call-blk-2"
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call-blk-2",
+                    "output": [
+                        {"type": "input_text", "text": "contact alice@example.org"},
+                        {"type": "input_text", "text": "token ghp_abcdefghijklmnopqrstuvwxyz123456"}
+                    ]
+                }
+            }),
+            // 3. Mixed empty + unsupported + valid text + omitted media block
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "view_image",
+                    "arguments": "{\"path\":\"chart.png\"}",
+                    "call_id": "call-blk-3"
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call-blk-3",
+                    "output": [
+                        {"type": "input_text", "text": ""},
+                        {"type": "unsupported_blob", "opaque": 123},
+                        serde_json::Value::Null,
+                        {"type": "input_text", "text": "gamma"},
+                        {"type": "input_image", "image_url": tiny_png_uri}
+                    ]
+                }
+            }),
+            // 4. Empty output array
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "noop_empty",
+                    "arguments": "{}",
+                    "call_id": "call-blk-4"
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call-blk-4",
+                    "output": []
+                }
+            }),
+            // 5. Unsupported-only output array
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "noop_unsupported",
+                    "arguments": "{}",
+                    "call_id": "call-blk-5"
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call-blk-5",
+                    "output": [{"type": "audio_blob", "bytes": 42}]
+                }
+            })
+        );
+
+        let redacted = redact_jsonl(
+            &raw,
+            &trace_path,
+            &allow,
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("redact codex block-list trace");
+        let atif = render_atif_v2_jsonl(&redacted, "env-codex-blocks").expect("render atif");
+        let (_, _, steps) = parse_atif_lines(&atif);
+
+        // 1 session_meta + 5 tool-call steps (all 5 pure tool outputs linked onto their actions).
+        assert_eq!(steps.len(), 6, "expected 6 steps, got {steps:#?}");
+
+        // 1. Ordered multi-block function_call_output preserved cleanly.
+        let out1 = &steps[1]["step"]["actions"][0]["output"][0];
+        assert_eq!(out1["type"], "text");
+        assert_eq!(out1["text"], "alpha\nbeta");
+        assert!(out1.get("modified_fields").is_none());
+
+        // 2. Ordered multi-block custom_tool_call_output preserves redacted markers + modified_fields.
+        let out2 = &steps[2]["step"]["actions"][0]["output"][0];
+        let text2 = out2["text"].as_str().expect("out2 text");
+        assert_eq!(
+            text2,
+            "contact [REDACTED:EMAIL]\ntoken [REDACTED:SECRET_TOKEN]"
+        );
+        let redactions2 = out2["modified_fields"]["text"]["redactions"]
+            .as_array()
+            .expect("out2 modified_fields.text.redactions");
+        assert!(
+            redactions2.iter().any(|r| r["code"] == "tc:email"),
+            "expected tc:email in {redactions2:?}"
+        );
+        assert!(
+            redactions2.iter().any(|r| r["code"] == "tc:secret_token"),
+            "expected tc:secret_token in {redactions2:?}"
+        );
+
+        // 3. Empty/unsupported blocks skipped cleanly without dropping valid text or omitted media.
+        let out3 = &steps[3]["step"]["actions"][0]["output"][0];
+        assert_eq!(out3["text"], "gamma\n[OMITTED:media_data_uri]");
+        let redactions3 = out3["modified_fields"]["text"]["redactions"]
+            .as_array()
+            .expect("out3 modified_fields.text.redactions");
+        assert!(
+            redactions3.iter().any(|r| r["code"] == "tc:media_data_uri"),
+            "expected tc:media_data_uri in {redactions3:?}"
+        );
+
+        // 4 & 5. Empty and unsupported-only arrays remain deterministic and schema-valid.
+        assert_eq!(steps[4]["step"]["actions"][0]["output"][0]["text"], "");
+        assert!(
+            steps[4]["step"]["actions"][0]["output"][0]
+                .get("modified_fields")
+                .is_none()
+        );
+        assert_eq!(steps[5]["step"]["actions"][0]["output"][0]["text"], "");
+        assert!(
+            steps[5]["step"]["actions"][0]["output"][0]
+                .get("modified_fields")
+                .is_none()
+        );
     }
 }

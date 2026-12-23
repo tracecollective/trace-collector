@@ -256,6 +256,12 @@ impl Assessment {
         let surface = if pointer.contains("/tool")
             || pointer.contains("/arguments")
             || pointer.contains("/input/")
+            || pointer == "/payload/input"
+            || pointer.starts_with("/payload/input/")
+            || pointer == "/payload/output"
+            || pointer.starts_with("/payload/output/")
+            || pointer == "/output"
+            || pointer.starts_with("/output/")
         {
             "tool"
         } else if matches!(
@@ -524,5 +530,88 @@ impl Assessment {
             s.push_str("Ignored material requires separate review of the prepared archive.\n");
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assessment_record_classifies_codex_block_list_tool_outputs_as_tool() {
+        let mut assessment = Assessment::default();
+        assessment.record(
+            "personal",
+            "EMAIL",
+            Action::Redact,
+            0,
+            "/payload/output/0/text",
+        );
+        assessment.record(
+            "credentials",
+            "API_KEY",
+            Action::Redact,
+            1,
+            "/payload/output",
+        );
+        assessment.record("personal", "PHONE", Action::Redact, 2, "/output/1/text");
+        assessment.record("personal", "PERSON", Action::Redact, 3, "/payload/input");
+        assessment.record("personal", "URL", Action::Redact, 4, "/message/content");
+        assessment.record(
+            "company",
+            "COMPANY_FIELD",
+            Action::Redact,
+            5,
+            "/metadata/org",
+        );
+
+        assert_eq!(
+            assessment.findings["EMAIL"]
+                .surfaces
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec!["tool"]
+        );
+        assert_eq!(
+            assessment.findings["API_KEY"]
+                .surfaces
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec!["tool"]
+        );
+        assert_eq!(
+            assessment.findings["PHONE"]
+                .surfaces
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec!["tool"]
+        );
+        assert_eq!(
+            assessment.findings["PERSON"]
+                .surfaces
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec!["tool"]
+        );
+        assert_eq!(
+            assessment.findings["URL"]
+                .surfaces
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec!["message"]
+        );
+        assert_eq!(
+            assessment.findings["COMPANY_FIELD"]
+                .surfaces
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec!["structured"]
+        );
     }
 }
