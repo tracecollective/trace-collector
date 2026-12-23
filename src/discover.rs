@@ -574,4 +574,78 @@ mod tests {
         assert!(table.contains("tool errors unknown"), "{table}");
         assert!(!table.contains("PRIVATE-WORDS"));
     }
+
+    #[test]
+    fn discover_normalizes_local_file_uris_and_rejects_remote_or_outside() {
+        let dir = tempdir().expect("tempdir");
+        let allowed_proj = dir.path().join("allowed").join("repo");
+        let sub_dir = allowed_proj.join("sub dir");
+        let outside_proj = dir.path().join("outside").join("repo");
+        let codex_dir = dir.path().join("codex_sessions");
+        fs::create_dir_all(&sub_dir).expect("mkdir sub_dir");
+        fs::create_dir_all(&outside_proj).expect("mkdir outside");
+        fs::create_dir_all(&codex_dir).expect("mkdir codex");
+
+        let allowed_uri = format!("file://{}", allowed_proj.display());
+        let allowed_sub_uri = format!("file://{}/sub%20dir", allowed_proj.display());
+        let outside_uri = format!("file://{}", outside_proj.display());
+        let remote_uri = format!("file://remote-host{}", allowed_proj.display());
+
+        fs::write(
+            codex_dir.join("ok_root.jsonl"),
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "cwd": allowed_uri }
+            })
+            .to_string()
+                + "\n",
+        )
+        .expect("write ok_root");
+        fs::write(
+            codex_dir.join("ok_sub.jsonl"),
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "cwd": allowed_sub_uri }
+            })
+            .to_string()
+                + "\n",
+        )
+        .expect("write ok_sub");
+        fs::write(
+            codex_dir.join("bad_outside.jsonl"),
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "cwd": outside_uri }
+            })
+            .to_string()
+                + "\n",
+        )
+        .expect("write bad_outside");
+        fs::write(
+            codex_dir.join("bad_remote.jsonl"),
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "cwd": remote_uri }
+            })
+            .to_string()
+                + "\n",
+        )
+        .expect("write bad_remote");
+
+        let roots = AllowRoots::try_new(std::slice::from_ref(&allowed_proj)).expect("allow roots");
+        let report = discover_sessions(
+            &roots,
+            &DiscoverOptions {
+                codex_dir: Some(codex_dir),
+                ..DiscoverOptions::default()
+            },
+        )
+        .expect("discover");
+
+        assert_eq!(report.scanned_files, 4);
+        assert_eq!(report.skipped_outside_roots, 2);
+        assert_eq!(report.sessions.len(), 2);
+        assert_eq!(report.sessions[0].cwd, allowed_proj);
+        assert_eq!(report.sessions[1].cwd, sub_dir);
+    }
 }

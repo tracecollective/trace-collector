@@ -124,6 +124,20 @@ fn print_assessment(report: &Assessment, json: bool) -> Result<ExitCode, Collect
     })
 }
 
+fn print_json_error(err: &CollectorError) -> ExitCode {
+    let code = match err {
+        CollectorError::SafetyBlock { code, .. } => *code,
+        CollectorError::InvalidInput { .. } | CollectorError::Json(_) => "invalid_input_or_policy",
+        CollectorError::Io { .. } => "input_unavailable",
+        _ => "detector_unavailable",
+    };
+    println!(
+        "{}",
+        json!({"schema":"privacy-assessment/v1","status":"error","code":code,"exit_code":err.exit_code().as_u8(),"next_action":"stop","artifact_created":false})
+    );
+    err.exit_code()
+}
+
 fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
     let color_mode = should_use_color(cli.no_color);
     match cli.command {
@@ -187,21 +201,7 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             // No source-controlled diagnostics on an agent's preflight channel.
             match assess_source(&input, None) {
                 Ok((_, _, report)) => print_assessment(&report, json),
-                Err(err) if json => {
-                    let code = match &err {
-                        CollectorError::SafetyBlock { code, .. } => *code,
-                        CollectorError::InvalidInput { .. } | CollectorError::Json(_) => {
-                            "invalid_input_or_policy"
-                        }
-                        CollectorError::Io { .. } => "input_unavailable",
-                        _ => "detector_unavailable",
-                    };
-                    println!(
-                        "{}",
-                        json!({"schema":"privacy-assessment/v1","status":"error","code":code,"exit_code":err.exit_code().as_u8(),"next_action":"stop","artifact_created":false})
-                    );
-                    Ok(err.exit_code())
-                }
+                Err(err) if json => Ok(print_json_error(&err)),
                 Err(err) => Err(err),
             }
         }
@@ -214,7 +214,11 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             atif,
             json,
         } => {
-            let (roots, trace, assessment) = assess_source(&input, keep_reviewed.as_deref())?;
+            let (roots, trace, assessment) = match assess_source(&input, keep_reviewed.as_deref()) {
+                Ok(v) => v,
+                Err(err) if json => return Ok(print_json_error(&err)),
+                Err(err) => return Err(err),
+            };
             let Some(redacted) = trace else {
                 return print_assessment(&assessment, json);
             };
@@ -298,7 +302,11 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                 }
             }
 
-            let result = package_res?;
+            let result = match package_res {
+                Ok(res) => res,
+                Err(err) if json => return Ok(print_json_error(&err)),
+                Err(err) => return Err(err),
+            };
 
             if json {
                 let mut summary = serde_json::to_value(&result)?;

@@ -550,3 +550,150 @@ fn mixed_workspace_record_fails_closed_unless_all_roots_approved() {
         }
     }
 }
+
+#[test]
+fn codex_file_uri_records_pass_when_local_and_fail_closed_with_json_on_outside_or_remote() {
+    let dir = tempdir().expect("tempdir");
+    let allowed = dir.path().join("allowed").join("SynthCodexRepo");
+    let sub_dir = allowed.join("sub dir");
+    let outside = dir.path().join("outside").join("OtherRepo");
+    fs::create_dir_all(&sub_dir).expect("mkdir sub_dir");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+
+    // Simulate a realistic Codex rollout where record 1 has a plain cwd and record 19
+    // introduces local `file:///...` and percent-encoded `file:///.../sub%20dir` URIs.
+    let mut lines = vec![
+        serde_json::json!({
+            "type": "session_meta",
+            "payload": { "cwd": allowed.display().to_string() }
+        })
+        .to_string(),
+    ];
+    for i in 2..=18 {
+        lines.push(
+            serde_json::json!({
+                "type": "event_msg",
+                "payload": { "type": "note", "text": format!("step {i}") }
+            })
+            .to_string(),
+        );
+    }
+    lines.push(
+        serde_json::json!({
+            "type": "turn_context",
+            "payload": {
+                "cwd": format!("file://{}", allowed.display()),
+                "workspace_roots": [format!("file://{}/sub%20dir", allowed.display())]
+            }
+        })
+        .to_string(),
+    );
+    let raw_ok = lines.join("\n") + "\n";
+
+    let trace_ok = dir.path().join("codex_ok.jsonl");
+    fs::write(&trace_ok, &raw_ok).expect("write trace_ok");
+    let allow = AllowRoots::try_new(std::slice::from_ref(&allowed)).expect("allow");
+
+    let redacted = redact_jsonl(
+        &raw_ok,
+        &trace_ok,
+        &allow,
+        &RulesOnlyDetector,
+        RedactOptions {
+            opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+        },
+    )
+    .expect("codex trace with local file:// URI at record 19 must succeed");
+    assert_eq!(redacted.records.len(), 19);
+    assert_eq!(
+        redacted.records[18].pointer("/payload/cwd"),
+        Some(&serde_json::Value::String(
+            "[OMITTED:workspace_path]".to_owned()
+        ))
+    );
+    assert_eq!(
+        redacted.records[18].pointer("/payload/workspace_roots/0"),
+        Some(&serde_json::Value::String(
+            "[OMITTED:workspace_path]".to_owned()
+        ))
+    );
+
+    if probe_gitleaks().available {
+        let out_ok = dir.path().join("prepared_ok");
+        let pkg = package_envelope_v1(
+            &redacted,
+            &out_ok,
+            PackageOptions {
+                emit_atif: true,
+                ..Default::default()
+            },
+        )
+        .expect("package local file:// codex trace");
+        let file = File::open(&pkg.archive_path).expect("open archive");
+        let decoder = zstd::stream::read::Decoder::new(file).expect("zstd decoder");
+        let mut archive = tar::Archive::new(decoder);
+        for entry_res in archive.entries().expect("entries") {
+            let mut entry = entry_res.expect("entry");
+            let mut body = String::new();
+            entry.read_to_string(&mut body).expect("read entry");
+            for forbidden in ["SynthCodexRepo", "file://", "sub%20dir", "sub dir"] {
+                assert!(!body.contains(forbidden), "leaked `{forbidden}` in archive");
+            }
+        }
+    }
+
+    // CLI `prepare --json` on outside/remote `file://` URIs must fail closed (exit 2),
+    // emit machine-readable JSON on stdout with empty stderr, and materialize zero files.
+    let bin = env!("CARGO_BIN_EXE_trace-collector");
+    for (label, bad_uri) in [
+        ("outside", format!("file://{}", outside.display())),
+        ("remote", format!("file://remote-host{}", allowed.display())),
+    ] {
+        let bad_trace = dir.path().join(format!("codex_{label}.jsonl"));
+        let bad_raw = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "cwd": allowed.display().to_string() }
+            }),
+            serde_json::json!({
+                "type": "turn_context",
+                "payload": { "cwd": bad_uri }
+            })
+        );
+        fs::write(&bad_trace, &bad_raw).expect("write bad trace");
+
+        let out_bad = dir.path().join(format!("out_{label}"));
+        let output = std::process::Command::new(bin)
+            .args([
+                "prepare",
+                "--json",
+                "--source",
+                bad_trace.to_str().expect("utf8"),
+                "--out",
+                out_bad.to_str().expect("utf8"),
+                "--allow-root",
+                allowed.to_str().expect("utf8"),
+            ])
+            .output()
+            .expect("run cli prepare --json");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "case `{label}` must exit 2; stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "case `{label}` `prepare --json` must not emit stderr, got: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("valid error JSON on stdout");
+        assert_eq!(payload["status"], "error");
+        assert_eq!(payload["code"], "outside_allow_roots");
+        assert_eq!(payload["exit_code"], 2);
+        assert_eq!(payload["artifact_created"], false);
+        assert!(!out_bad.exists());
+    }
+}

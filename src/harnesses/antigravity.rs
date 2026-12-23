@@ -222,67 +222,17 @@ fn parse_workspace_uris_json(raw: &str) -> Vec<PathBuf> {
     };
     let mut out = Vec::new();
     for item in items {
-        if let Some(s) = item.as_str()
-            && let Some(path) = decode_file_uri(s)
-        {
-            out.push(path);
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                let path = crate::provenance::normalize_workspace_path_for_check(trimmed);
+                if !out.contains(&path) {
+                    out.push(path);
+                }
+            }
         }
     }
     out
-}
-
-fn decode_file_uri(uri: &str) -> Option<PathBuf> {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(rest) = trimmed.strip_prefix("file://") {
-        let path_part = if let Some(local) = rest.strip_prefix("localhost/") {
-            format!("/{local}")
-        } else if rest.starts_with('/') {
-            rest.to_owned()
-        } else {
-            // Reject remote host file:// URIs (e.g. file://otherhost/...)
-            return None;
-        };
-        let decoded = percent_decode_utf8(&path_part)?;
-        let normalized = decoded.trim_end_matches('/');
-        if normalized.is_empty() {
-            return Some(PathBuf::from("/"));
-        }
-        return Some(PathBuf::from(normalized));
-    }
-    if trimmed.starts_with('/') {
-        return Some(PathBuf::from(trimmed));
-    }
-    None
-}
-
-fn percent_decode_utf8(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = hex_nibble(bytes[i + 1])?;
-            let lo = hex_nibble(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 struct AntigravityMeta {

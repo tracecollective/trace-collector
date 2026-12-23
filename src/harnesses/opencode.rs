@@ -115,7 +115,7 @@ fn extract_directories_from_session_row(map: &Map<String, Value>) -> Vec<PathBuf
     if let Some(s) = map.get("path").and_then(Value::as_str)
         && !s.trim().is_empty()
     {
-        let p = PathBuf::from(s.trim());
+        let p = crate::provenance::normalize_workspace_path_for_check(s);
         if !cwds.contains(&p) {
             cwds.push(p);
         }

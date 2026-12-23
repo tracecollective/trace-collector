@@ -164,6 +164,15 @@ fn parse_and_validate_allow_roots(
         for cwd in extract_all_workspace_paths(&val) {
             // Enforce allow_roots on EVERY explicit workspace/directory path on EVERY record.
             if !allow_roots.contains(&cwd) {
+                let hint = if crate::provenance::is_non_local_or_invalid_uri(&cwd) {
+                    "only local filesystem paths and local file:// URIs inside --allow-root are allowed"
+                        .to_owned()
+                } else {
+                    format!(
+                        "pass --allow-root {} if you intentionally want to prepare this project's trace",
+                        cwd.display()
+                    )
+                };
                 return Err(CollectorError::SafetyBlock {
                     code: "outside_allow_roots",
                     message: format!(
@@ -171,10 +180,7 @@ fn parse_and_validate_allow_roots(
                         idx + 1,
                         cwd.display()
                     ),
-                    hint: format!(
-                        "pass --allow-root {} if you intentionally want to prepare this project's trace",
-                        cwd.display()
-                    ),
+                    hint,
                 });
             }
             if session_cwd.is_none() {
@@ -199,16 +205,22 @@ fn parse_and_validate_allow_roots(
         );
         for candidate in &candidates {
             if !allow_roots.contains(candidate) {
+                let hint = if crate::provenance::is_non_local_or_invalid_uri(candidate) {
+                    "only local filesystem paths and local file:// URIs inside --allow-root are allowed"
+                        .to_owned()
+                } else {
+                    format!(
+                        "pass --allow-root {} if you intentionally want to prepare this project's trace",
+                        candidate.display()
+                    )
+                };
                 return Err(CollectorError::SafetyBlock {
                     code: "outside_allow_roots",
                     message: format!(
                         "session workspace path '{}' is outside --allow-root",
                         candidate.display()
                     ),
-                    hint: format!(
-                        "pass --allow-root {} if you intentionally want to prepare this project's trace",
-                        candidate.display()
-                    ),
+                    hint,
                 });
             }
         }
@@ -956,7 +968,7 @@ fn collect_workspace_paths_rec(
             if is_workspace_path_field(key_name, pointer) {
                 let trimmed = s.trim();
                 if !trimmed.is_empty() {
-                    let path = PathBuf::from(trimmed);
+                    let path = crate::provenance::normalize_workspace_path_for_check(trimmed);
                     if !out.contains(&path) {
                         out.push(path);
                     }
@@ -996,6 +1008,7 @@ fn is_workspace_path_field(key_name: Option<&str>, pointer: &str) -> bool {
                 | "workspace_dir"
                 | "workspace_path"
                 | "workspace_root"
+                | "workspace_uri"
                 | "project_root"
                 | "project_dir"
                 | "project_path"
@@ -1009,6 +1022,7 @@ fn is_workspace_path_field(key_name: Option<&str>, pointer: &str) -> bool {
     if pointer.ends_with("/path/root")
         || pointer.ends_with("/session/path")
         || pointer.contains("/workspace_roots/")
+        || pointer.contains("/workspace_uris/")
         || pointer.contains("/workspaces/")
         || pointer.contains("/active_workspaces/")
         || pointer.contains("/sandboxes/")
@@ -1565,6 +1579,122 @@ mod tests {
                 Some(&Value::String(
                     "System instructions for [REDACTED:EMAIL] across every turn.".to_owned()
                 ))
+            );
+        }
+    }
+
+    #[test]
+    fn file_uri_workspace_paths_normalize_scrub_and_fail_closed() {
+        let dir = tempdir().expect("tempdir");
+        let allowed = dir.path().join("allowed").join("repo");
+        let sub_dir = allowed.join("sub dir");
+        let outside = dir.path().join("outside").join("repo");
+        fs::create_dir_all(&sub_dir).expect("mkdir sub_dir");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        let trace_path = dir.path().join("codex-rollout.jsonl");
+        let allow = AllowRoots::try_new(std::slice::from_ref(&allowed)).expect("allow");
+
+        let allowed_uri = format!("file://{}", allowed.display());
+        let allowed_localhost_uri = format!("file://localhost{}", allowed.display());
+        let allowed_sub_uri = format!("file://{}/sub%20dir", allowed.display());
+        let outside_uri = format!("file://{}", outside.display());
+        let remote_uri = format!("file://remote-host{}", allowed.display());
+
+        // 1. Local file:///allowed/repo, file://localhost/allowed/repo, and
+        //    file:///allowed/repo/sub%20dir are accepted AND scrubbed to [OMITTED:workspace_path].
+        let valid_raw = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "cwd": allowed.display().to_string() }
+            }),
+            serde_json::json!({
+                "type": "turn_context",
+                "payload": {
+                    "cwd": allowed_uri,
+                    "workspace_roots": [allowed_localhost_uri, allowed_sub_uri],
+                    "workspace_uri": format!("file://{}/sub%20dir", allowed.display())
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": { "role": "assistant", "content": "All good." }
+            })
+        );
+        validate_jsonl_allow_roots(&valid_raw, &trace_path, &allow)
+            .expect("local file:// URIs under allow_root must pass validation");
+        let redacted = redact_jsonl(
+            &valid_raw,
+            &trace_path,
+            &allow,
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("local file:// URIs under allow_root must redact");
+        assert_eq!(
+            redacted.records[1].pointer("/payload/cwd"),
+            Some(&Value::String("[OMITTED:workspace_path]".to_owned()))
+        );
+        assert_eq!(
+            redacted.records[1].pointer("/payload/workspace_roots/0"),
+            Some(&Value::String("[OMITTED:workspace_path]".to_owned()))
+        );
+        assert_eq!(
+            redacted.records[1].pointer("/payload/workspace_roots/1"),
+            Some(&Value::String("[OMITTED:workspace_path]".to_owned()))
+        );
+        assert_eq!(
+            redacted.records[1].pointer("/payload/workspace_uri"),
+            Some(&Value::String("[OMITTED:workspace_path]".to_owned()))
+        );
+        let joined = redacted
+            .records
+            .iter()
+            .map(|r| serde_json::to_string(r).expect("serialize"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !joined.contains("file://"),
+            "file:// workspace URI must be scrubbed from prepared output: {joined}"
+        );
+        assert!(
+            !joined.contains("sub%20dir") && !joined.contains("sub dir"),
+            "workspace subdir must be scrubbed from prepared output: {joined}"
+        );
+
+        // 2. file:///outside/repo, file://remote-host/allowed/repo, NUL, and non-file schemes
+        //    MUST fail closed with outside_allow_roots even when record 1 is allowed!
+        for bad_uri in [
+            outside_uri,
+            remote_uri,
+            format!("file://{}/sub%00dir", allowed.display()),
+            format!("https://evil.example{}", allowed.display()),
+            format!("file://{}/%2e%2e/%2e%2e/outside/repo", allowed.display()),
+        ] {
+            let bad_raw = format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "session_meta",
+                    "payload": { "cwd": allowed.display().to_string() }
+                }),
+                serde_json::json!({
+                    "type": "turn_context",
+                    "payload": { "cwd": bad_uri }
+                })
+            );
+            let err = validate_jsonl_allow_roots(&bad_raw, &trace_path, &allow)
+                .expect_err("disallowed/remote/malformed URI must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    CollectorError::SafetyBlock {
+                        code: "outside_allow_roots",
+                        ..
+                    }
+                ),
+                "expected outside_allow_roots for `{bad_uri}`, got {err:?}"
             );
         }
     }
