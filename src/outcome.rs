@@ -63,42 +63,71 @@ pub fn stop_reason(rec: &Value) -> StopReason {
     })
 }
 
-/// Whether a Codex tool output reports failure, from its explicit `success` flag or exit code.
-pub(crate) fn codex_output_errored(payload: &Value) -> Option<bool> {
-    // A failure anywhere wins: an outer success can wrap a command that failed.
-    let inner = payload.get("output").and_then(codex_result_errored);
-    match payload.get("success").and_then(Value::as_bool) {
-        Some(ok) => Some(!ok || inner == Some(true)),
-        None => inner,
+/// What a Codex result says about its command. Ordered so the maximum is the combined status:
+/// any failure wins, then anything unfinished, then success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CommandStatus {
+    /// Nothing about the outcome was recorded.
+    Absent,
+    Succeeded,
+    /// A command result has no outcome yet, so it could still fail.
+    Unresolved,
+    Failed,
+}
+
+impl CommandStatus {
+    fn from_failed(failed: bool) -> Self {
+        if failed {
+            Self::Failed
+        } else {
+            Self::Succeeded
+        }
+    }
+
+    /// Read the `success` flag and exit code of one result object.
+    fn of_fields(result: &Value) -> Self {
+        let flag = result
+            .get("success")
+            .and_then(Value::as_bool)
+            .map(|ok| Self::from_failed(!ok));
+        let code = result
+            .pointer("/metadata/exit_code")
+            .or_else(|| result.get("exit_code"))
+            .and_then(Value::as_i64)
+            .map(|c| Self::from_failed(c != 0));
+        flag.max(code).unwrap_or(Self::Absent)
     }
 }
 
-fn codex_result_errored(output: &Value) -> Option<bool> {
-    let parsed;
-    let (envelope, text) = match output {
-        Value::String(s) => {
-            parsed = serde_json::from_str::<Value>(s)
-                .ok()
-                .filter(|v| v.get("output").is_some());
-            (parsed.as_ref(), Some(s.as_str()))
-        }
-        Value::Object(_) => (Some(output), None),
-        Value::Array(parts) => return codex_script_errored(parts),
-        _ => return None,
-    };
-    if let Some(env) = envelope {
-        let failed = env
-            .pointer("/metadata/exit_code")
-            .or_else(|| env.get("exit_code"))
-            .and_then(Value::as_i64)
-            .map(|c| c != 0);
-        return match env.get("success").and_then(Value::as_bool) {
-            Some(ok) => Some(!ok || failed == Some(true)),
-            None => failed,
-        };
+/// Whether a Codex tool output reports failure, from its explicit `success` flag or exit code.
+/// `None` when the outcome was not recorded or a command had not finished.
+pub(crate) fn codex_output_errored(payload: &Value) -> Option<bool> {
+    let inner = payload
+        .get("output")
+        .map_or(CommandStatus::Absent, codex_result_status);
+    match CommandStatus::of_fields(payload).max(inner) {
+        CommandStatus::Failed => Some(true),
+        CommandStatus::Succeeded => Some(false),
+        CommandStatus::Unresolved | CommandStatus::Absent => None,
     }
+}
+
+fn codex_result_status(output: &Value) -> CommandStatus {
+    let text = match output {
+        Value::String(s) => {
+            if let Ok(env) = serde_json::from_str::<Value>(s)
+                && env.get("output").is_some()
+            {
+                return CommandStatus::of_fields(&env);
+            }
+            s
+        }
+        Value::Object(_) => return CommandStatus::of_fields(output),
+        Value::Array(parts) => return codex_script_status(parts),
+        _ => return CommandStatus::Absent,
+    };
     // Plain-text header. Stop at the first other line so command output cannot set the status.
-    for line in text?.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let lower = line.to_ascii_lowercase();
         for prefix in ["process exited with code ", "exit code: "] {
             if let Some(code) = lower.strip_prefix(prefix) {
@@ -106,51 +135,50 @@ fn codex_result_errored(output: &Value) -> Option<bool> {
                     .trim_end_matches('.')
                     .trim()
                     .parse::<i64>()
-                    .ok()
-                    .map(|c| c != 0);
+                    .map_or(CommandStatus::Absent, |c| {
+                        CommandStatus::from_failed(c != 0)
+                    });
             }
         }
         if !["chunk id:", "wall time:", "original token count:"]
             .iter()
             .any(|h| lower.starts_with(h))
         {
-            return None;
+            break;
         }
     }
-    None
+    CommandStatus::Absent
 }
 
 /// Codex script output: a status part, then one part per value the script printed.
 ///
 /// "Script completed" only says the script ran. A command inside may still have failed,
-/// so the result is known only when a printed command result carries its exit code.
-fn codex_script_errored(parts: &[Value]) -> Option<bool> {
+/// so the result is known only when every printed command result carries its outcome.
+fn codex_script_status(parts: &[Value]) -> CommandStatus {
     let mut texts = parts
         .iter()
         .filter_map(|p| p.get("text").and_then(Value::as_str));
-    let status = texts.next()?.trim_start();
-    if status.starts_with("Script failed") {
-        return Some(true);
+    let header = texts.next().unwrap_or_default().trim_start();
+    if header.starts_with("Script failed") {
+        return CommandStatus::Failed;
     }
-    if !status.starts_with("Script completed") {
-        return None;
+    if !header.starts_with("Script completed") {
+        return CommandStatus::Absent;
     }
-    let mut errored = None;
-    let mut unresolved = false;
+    let mut status = CommandStatus::Absent;
     for value in texts.filter_map(|t| serde_json::from_str::<Value>(t).ok()) {
         let results = match &value {
             Value::Array(items) => items.as_slice(),
             other => std::slice::from_ref(other),
         };
         for result in results.iter().filter(|r| r.get("output").is_some()) {
-            match result.get("exit_code").and_then(Value::as_i64) {
-                Some(code) => errored = errored.max(Some(code != 0)),
-                None => unresolved = true,
-            }
+            status = status.max(match CommandStatus::of_fields(result) {
+                CommandStatus::Absent => CommandStatus::Unresolved,
+                known => known,
+            });
         }
     }
-    // A command still running could yet fail, so its finished neighbours do not prove success.
-    errored.filter(|failed| *failed || !unresolved)
+    status
 }
 
 /// `OpenCode` tool blocks carry their own finished state.
@@ -388,6 +416,34 @@ mod tests {
                 want,
                 "{parts:?}"
             );
+        }
+    }
+
+    #[test]
+    fn codex_script_results_combine_flags_codes_and_unfinished_commands() {
+        let zero = r#"{"output":"","exit_code":0}"#;
+        let running = r#"{"output":"","session_id":123}"#;
+        let failed_zero = r#"{"output":"","success":false,"exit_code":0}"#;
+        let failed = r#"{"output":"","success":false}"#;
+        let ok = r#"{"output":"","success":true}"#;
+        for (outer, printed, want) in [
+            (Some(true), format!("[{zero},{running}]"), None),
+            (Some(true), running.to_owned(), None),
+            (Some(true), "plain text".to_owned(), Some(false)),
+            (Some(true), zero.to_owned(), Some(false)),
+            (Some(false), format!("[{zero},{running}]"), Some(true)),
+            (None, failed_zero.to_owned(), Some(true)),
+            (None, failed.to_owned(), Some(true)),
+            (None, ok.to_owned(), Some(false)),
+            (None, format!("[{running},{failed}]"), Some(true)),
+        ] {
+            let mut payload = json!({"output": [
+                {"type": "input_text", "text": "Script completed\nOutput:\n"},
+                {"type": "input_text", "text": printed}]});
+            if let Some(ok) = outer {
+                payload["success"] = ok.into();
+            }
+            assert_eq!(codex_output_errored(&payload), want, "{payload}");
         }
     }
 
