@@ -64,11 +64,13 @@ fn open_readonly_sqlite(db_path: &Path) -> Result<Connection, CollectorError> {
         hint: "verify the file is a readable SQLite database".to_owned(),
     })?;
 
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
-        .map_err(|e| CollectorError::InvalidInput {
-            message: format!("failed to harden OpenCode SQLite connection: {e}"),
-            hint: "check SQLite database integrity".to_owned(),
-        })?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 2000;",
+    )
+    .map_err(|e| CollectorError::InvalidInput {
+        message: format!("failed to harden OpenCode SQLite connection: {e}"),
+        hint: "check SQLite database integrity".to_owned(),
+    })?;
 
     Ok(conn)
 }

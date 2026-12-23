@@ -14,6 +14,9 @@ Ask the user which project directory (`--allow-root <dir>`) to inspect and wheth
 ```sh
 trace-collector discover --allow-root <dir> --signals --json \
   | python3 <skill-dir>/scripts/triage_signals.py --json
+
+# Or narrow directly by keyword/regex, tool errors, stop reason, or date without printing raw text:
+trace-collector search --allow-root <dir> --coding-only --has-tool-errors "<query>" --json
 ```
 
 Summarize the triage picture: harnesses represented, `coding_sessions` separated from `automatic_review` sessions, origin mix, tool-error leaders, non-completed endings, heaviest sessions, and `size_bytes` outliers. Use `size_bytes` and coding-session counts when selecting candidates to prepare.

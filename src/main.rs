@@ -22,6 +22,9 @@ use trace_collector::privacy::{Assessment, Policy};
 use trace_collector::provenance::AllowRoots;
 use trace_collector::redactor::{RedactOptions, RedactedTrace, assess_jsonl};
 use trace_collector::review_tui::{ColorMode, ReviewOutputMode, load_review_target, run_review};
+use trace_collector::search::{
+    SearchOptions, format_search_table, parse_since_now, search_sessions,
+};
 use trace_collector::submit::{
     HfSubmitTarget, SubmitMode, SubmitRequest, TargetSelection, TcSubmitTarget, execute_submit,
     format_submit_human,
@@ -194,6 +197,67 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print!("{}", format_discovery_table(&report));
+            }
+            Ok(ExitCode::Success)
+        }
+        Command::Search {
+            query,
+            query_flag,
+            allow_roots,
+            regex,
+            ignore_case,
+            harnesses,
+            origins,
+            coding_only,
+            has_tool_errors,
+            ended_on_tool_error,
+            stop_reasons,
+            min_user_turns,
+            since,
+            limit,
+            sort,
+            claude_dir,
+            codex_dir,
+            pi_dir,
+            hermes_db,
+            antigravity_dir,
+            opencode_db,
+            json,
+        } => {
+            let roots = AllowRoots::try_new(&allow_roots)?;
+            let since_unix_secs = match since.as_deref() {
+                Some(spec) => Some(parse_since_now(spec)?),
+                None => None,
+            };
+            let discover = DiscoverOptions::with_defaults(
+                claude_dir,
+                codex_dir,
+                pi_dir,
+                hermes_db,
+                antigravity_dir,
+                opencode_db,
+            );
+            let opts = SearchOptions {
+                discover,
+                query: query.or(query_flag),
+                regex,
+                ignore_case,
+                harnesses,
+                origins,
+                coding_only,
+                has_tool_errors,
+                ended_on_tool_error,
+                stop_reasons,
+                min_user_turns,
+                since_unix_secs,
+                limit,
+                sort,
+            };
+            let report = search_sessions(&roots, &opts)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_search_table(&report));
             }
             Ok(ExitCode::Success)
         }

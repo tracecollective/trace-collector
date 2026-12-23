@@ -23,6 +23,7 @@ pub mod privacy;
 pub mod provenance;
 pub mod redactor;
 pub mod review_tui;
+pub mod search;
 pub mod submit;
 pub mod trace_rules;
 pub mod trufflehog;

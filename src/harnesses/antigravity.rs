@@ -8,6 +8,7 @@ use crate::harnesses::HarnessDiscovery;
 use crate::provenance::AllowRoots;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -207,11 +208,13 @@ fn open_summaries_db(db_path: &Path) -> Result<SummariesDb, CollectorError> {
         hint: "verify conversation_summaries.db is a readable SQLite database".to_owned(),
     })?;
 
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
-        .map_err(|e| CollectorError::InvalidInput {
-            message: format!("failed to harden Antigravity SQLite connection: {e}"),
-            hint: "check SQLite database integrity".to_owned(),
-        })?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 2000;",
+    )
+    .map_err(|e| CollectorError::InvalidInput {
+        message: format!("failed to harden Antigravity SQLite connection: {e}"),
+        hint: "check SQLite database integrity".to_owned(),
+    })?;
 
     Ok(SummariesDb { conn })
 }
@@ -308,7 +311,74 @@ fn inspect_antigravity_file(
     })
 }
 
-fn infer_conversation_id_from_path(path: &Path) -> Option<String> {
+/// Locate an ancestor `conversation_summaries.db` entry even if it is a symlink so
+/// callers fail closed instead of silently treating a symlinked DB as absent.
+fn find_conversation_summaries_db_any(start: &Path) -> Option<PathBuf> {
+    let mut current = if start.is_dir() {
+        Some(start)
+    } else {
+        start.parent()
+    };
+    for _ in 0..8 {
+        let dir = current?;
+        let candidate = dir.join("conversation_summaries.db");
+        if fs::symlink_metadata(&candidate).is_ok() {
+            return Some(candidate);
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+/// Load all `conversation_id -> workspace_paths` mappings from the sibling/ancestor
+/// `conversation_summaries.db` once (strictly read-only, refusing symlinks) so
+/// parallel scanners can perform lock-free lookups.
+///
+/// Fails closed if `conversation_summaries.db` exists on disk (including as a symlink)
+/// but cannot be opened or queried. Returns an empty map only when no DB file exists.
+pub(crate) fn load_workspace_uris_map(
+    dir: &Path,
+) -> Result<HashMap<String, Vec<PathBuf>>, CollectorError> {
+    let mut out = HashMap::new();
+    let Some(db_path) = find_conversation_summaries_db_any(dir) else {
+        return Ok(out);
+    };
+    let db = open_summaries_db(&db_path)?;
+    let mut stmt = db
+        .conn
+        .prepare("SELECT conversation_id, workspace_uris FROM conversation_summaries")
+        .map_err(|e| CollectorError::InvalidInput {
+            message: format!(
+                "failed to prepare Antigravity summaries query on {}: {e}",
+                db_path.display()
+            ),
+            hint: "verify conversation_summaries.db schema and integrity".to_owned(),
+        })?;
+    let mut rows = stmt.query([]).map_err(|e| CollectorError::InvalidInput {
+        message: format!(
+            "failed to query Antigravity summaries on {}: {e}",
+            db_path.display()
+        ),
+        hint: "verify conversation_summaries.db is readable and not locked".to_owned(),
+    })?;
+    while let Some(row) = rows.next().map_err(|e| CollectorError::InvalidInput {
+        message: format!(
+            "failed to read Antigravity summary row on {}: {e}",
+            db_path.display()
+        ),
+        hint: "verify conversation_summaries.db integrity".to_owned(),
+    })? {
+        if let (Ok(conv_id), Ok(raw_json)) = (row.get::<_, String>(0), row.get::<_, String>(1)) {
+            let paths = parse_workspace_uris_json(&raw_json);
+            if !paths.is_empty() {
+                out.insert(conv_id, paths);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn infer_conversation_id_from_path(path: &Path) -> Option<String> {
     let mut current = path.parent();
     while let Some(dir) = current {
         if let Some(name) = dir.file_name().and_then(|n| n.to_str())
@@ -322,7 +392,7 @@ fn infer_conversation_id_from_path(path: &Path) -> Option<String> {
     None
 }
 
-fn collect_antigravity_transcripts(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_antigravity_transcripts(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };

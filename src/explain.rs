@@ -39,7 +39,7 @@ pub fn get_explain(topic: ExplainTopic) -> ExplainDoc {
                 "2. Retroactive & local-first: no background hooks, no always-on daemon, no automatic uploads.",
                 "3. Offline redaction: runs in-process eg2cpu INT8-G64 (nekomimi-llc/egemma-pii-secrets) + deterministic rules + mandatory fail-closed Gitleaks (+ optional TruffleHog).",
                 "4. Works 100% locally today: emits BagIt-inspired envelope-v1 (.tc.tar.zst), ATIF v2.0 (.atif.jsonl), masked review TUI, and direct Hugging Face upload (--target hf).",
-                "5. Start with `trace-collector doctor --json`, then `discover --allow-root <dir> --json`, `assess --source FILE --allow-root DIR --json`, then `prepare --atif`, `review`, and `submit --target hf`.",
+                "5. Start with `trace-collector doctor --json`, then `discover --allow-root <dir> --json` or `search --allow-root <dir> [QUERY] --json`, `assess --source FILE --allow-root DIR --json`, then `prepare --atif`, `review`, and `submit --target hf`.",
             ],
         },
         ExplainTopic::Safety => ExplainDoc {
@@ -144,6 +144,7 @@ pub fn capabilities() -> Capabilities {
             "explain",
             "capabilities",
             "discover",
+            "search",
             "assess",
             "prepare",
             "submit",

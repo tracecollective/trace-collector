@@ -5,6 +5,7 @@
 
 use crate::explain::ExplainTopic;
 use crate::redactor::OpaqueCiphertextPolicy;
+use crate::search::{HarnessFilter, OriginFilter, SearchSort, StopReasonFilter};
 use crate::submit::TargetSelection;
 use crate::trufflehog::CredentialProfile;
 use crate::upload_hf::{
@@ -145,6 +146,102 @@ pub enum Command {
         signals: bool,
 
         /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Stateless, zero-DB, privacy-first search across allowed sessions (prints metadata, counts, and signals — never raw trace text).
+    Search {
+        /// Optional query text to match (literal substring by default; pass --regex for regex; omit to filter by signals/metadata only).
+        #[arg(value_name = "QUERY", conflicts_with = "query_flag")]
+        query: Option<String>,
+
+        /// Optional query text (alternative to positional QUERY; useful when query starts with `-`).
+        #[arg(
+            short = 'q',
+            long = "query",
+            value_name = "TEXT",
+            allow_hyphen_values = true
+        )]
+        query_flag: Option<String>,
+
+        /// Allowed project root directory (repeatable; strictly enforced).
+        #[arg(long = "allow-root", required = true)]
+        allow_roots: Vec<PathBuf>,
+
+        /// Interpret QUERY as a Rust regular expression instead of a literal substring.
+        #[arg(long)]
+        regex: bool,
+
+        /// Case-insensitive matching (default is case-sensitive).
+        #[arg(short = 'i', long)]
+        ignore_case: bool,
+
+        /// Filter to one or more harnesses (`claude-code`, `codex`, `pi`, `hermes`, `antigravity`, `opencode`).
+        #[arg(long = "harness", value_enum, value_delimiter = ',')]
+        harnesses: Vec<HarnessFilter>,
+
+        /// Filter by session origin (`main`, `subagent`, `automatic_review`, `unknown`, `all`).
+        #[arg(long = "origin", value_enum, value_delimiter = ',')]
+        origins: Vec<OriginFilter>,
+
+        /// Exclude `automatic_review` sessions (shorthand for coding sessions only).
+        #[arg(long)]
+        coding_only: bool,
+
+        /// Only include sessions with at least one recorded tool error (`tool_errors > 0`).
+        #[arg(long)]
+        has_tool_errors: bool,
+
+        /// Only include sessions whose last tool result reported failure (`last_tool_errored == true`).
+        #[arg(long)]
+        ended_on_tool_error: bool,
+
+        /// Filter by last recognized ATIF v2.0 stop reason (`completed`, `tools`, `max_tokens`, `context_limit`, `refused`, `cancelled`, `timed_out`, `errored`).
+        #[arg(long = "stop-reason", value_enum, value_delimiter = ',')]
+        stop_reasons: Vec<StopReasonFilter>,
+
+        /// Only include sessions with at least N human user turns.
+        #[arg(long, value_name = "N")]
+        min_user_turns: Option<usize>,
+
+        /// Only include sessions modified since `<N>m|h|d|w` or UTC date `YYYY-MM-DD`.
+        #[arg(long, value_name = "SPEC")]
+        since: Option<String>,
+
+        /// Return at most N ranked sessions.
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+
+        /// Result sort order (`auto`, `matches`, `recent`, `errors`).
+        #[arg(long, value_enum, default_value_t = SearchSort::Auto)]
+        sort: SearchSort,
+
+        /// Override Claude Code projects directory (default: ~/.claude/projects).
+        #[arg(long)]
+        claude_dir: Option<PathBuf>,
+
+        /// Override Codex sessions directory (default: ~/.codex/sessions).
+        #[arg(long)]
+        codex_dir: Option<PathBuf>,
+
+        /// Override Pi sessions directory (default: ~/.pi/agent/sessions).
+        #[arg(long)]
+        pi_dir: Option<PathBuf>,
+
+        /// Override Hermes SQLite database path (default: ~/.hermes/state.db).
+        #[arg(long)]
+        hermes_db: Option<PathBuf>,
+
+        /// Override Antigravity brain directory (default: ~/.gemini/antigravity-cli/brain).
+        #[arg(long)]
+        antigravity_dir: Option<PathBuf>,
+
+        /// Override OpenCode SQLite database path (default: ~/.local/share/opencode/opencode.db).
+        #[arg(long)]
+        opencode_db: Option<PathBuf>,
+
+        /// Emit machine-readable JSON (`search-results/v1`) to stdout.
         #[arg(long)]
         json: bool,
     },

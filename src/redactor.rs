@@ -1125,7 +1125,7 @@ fn is_structural_metadata_key(key_name: Option<&str>) -> bool {
 /// Any free-form text, email (`@`), URL (`://`), base64/kv (`=`), or deterministic
 /// secret/PII pattern returns `false` so it ALWAYS goes through full neural + rule
 /// redaction (and mandatory Gitleaks always scans final outbound bytes regardless).
-fn is_safe_metadata_identifier(val: &str) -> bool {
+pub(crate) fn is_safe_metadata_identifier(val: &str) -> bool {
     if val.is_empty() || val.len() > 160 || val.contains("://") {
         return false;
     }

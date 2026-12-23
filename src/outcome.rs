@@ -237,6 +237,12 @@ pub struct SignalCounter {
 }
 
 impl SignalCounter {
+    /// Return the session origin already determined from records seen so far.
+    #[must_use]
+    pub(crate) fn current_origin(&self) -> Option<&'static str> {
+        self.signals.origin
+    }
+
     pub fn add(&mut self, rec: &Value) {
         // The first record that says wins: a forked session repeats its parent's records.
         self.signals.origin = self.signals.origin.or_else(|| session_origin(rec));
