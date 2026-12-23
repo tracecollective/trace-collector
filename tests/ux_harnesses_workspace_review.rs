@@ -200,6 +200,7 @@ fn discover_supports_pi_hermes_sqlite_and_antigravity_with_strict_allow_roots() 
             hermes_db: Some(hermes_db),
             antigravity_dir: Some(ag_dir),
             opencode_db: None,
+            signals: false,
         },
     )
     .expect("discover across all harnesses");

@@ -112,6 +112,7 @@ pub fn discover_antigravity_sessions(
             size_bytes: meta.size_bytes,
             record_count: meta.record_count,
             cwd_ignored_by_rules: cwd_ignored,
+            signals: None,
         });
     }
 

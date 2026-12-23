@@ -1,0 +1,324 @@
+//! Outcome facts read from native records: tool-result status, stop reasons, and
+//! per-session counts used to filter and sort sessions.
+//!
+//! Every value is a count, a boolean, or a fixed ATIF v2.0 stop reason. Session text
+//! and unrecognized native strings never leave this module. A fact the harness did
+//! not record stays absent instead of being guessed.
+
+use crate::atif::{extract_actions, extract_tool_results, infer_role, is_pure_tool_result_record};
+use serde::Serialize;
+use serde_json::Value;
+
+/// How a record says the agent's turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The harness recorded nothing.
+    Absent,
+    /// The harness recorded a value outside the known vocabulary.
+    Unrecognized,
+    /// A value from the ATIF v2.0 `Step.stop_reason` vocabulary.
+    Known(&'static str),
+}
+
+/// Read the native stop reason of a record and map it to ATIF v2.0.
+#[must_use]
+pub fn stop_reason(rec: &Value) -> StopReason {
+    if rec.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true) {
+        return StopReason::Known("errored");
+    }
+    // Codex records turn boundaries as events, not on the message.
+    if rec.get("type").and_then(Value::as_str) == Some("event_msg") {
+        return match rec.pointer("/payload/type").and_then(Value::as_str) {
+            Some("task_complete" | "task_completed" | "turn_complete" | "turn_completed") => {
+                StopReason::Known("completed")
+            }
+            Some("turn_aborted") => StopReason::Known("cancelled"),
+            Some("error") => StopReason::Known("errored"),
+            _ => StopReason::Absent,
+        };
+    }
+    let native = [
+        "/message/stop_reason",
+        "/message/stopReason",
+        "/stop_reason",
+        "/finish_reason",
+        "/data/finish",
+    ]
+    .iter()
+    .find_map(|p| rec.pointer(p).and_then(Value::as_str))
+    .filter(|s| !s.trim().is_empty());
+    let Some(native) = native else {
+        return StopReason::Absent;
+    };
+    StopReason::Known(match native.trim().to_ascii_lowercase().as_str() {
+        "end_turn" | "stop" | "stop_sequence" | "completed" => "completed",
+        "tool_use" | "tooluse" | "tool_calls" | "tool-calls" | "tools" => "tools",
+        "max_tokens" | "max_output_tokens" | "length" => "max_tokens",
+        "model_context_window_exceeded" | "context_length_exceeded" => "context_limit",
+        "refusal" | "refused" | "content_filter" | "content-filter" => "refused",
+        "aborted" | "cancelled" | "canceled" | "interrupted" => "cancelled",
+        "timeout" | "timed_out" => "timed_out",
+        "error" | "errored" => "errored",
+        _ => return StopReason::Unrecognized,
+    })
+}
+
+/// Whether a Codex tool output reports failure, from its explicit `success` flag or exit code.
+pub(crate) fn codex_output_errored(payload: &Value) -> Option<bool> {
+    if let Some(ok) = payload.get("success").and_then(Value::as_bool) {
+        return Some(!ok);
+    }
+    let output = payload.get("output")?;
+    let parsed;
+    let (envelope, text) = match output {
+        Value::String(s) => {
+            parsed = serde_json::from_str::<Value>(s)
+                .ok()
+                .filter(|v| v.get("output").is_some());
+            (parsed.as_ref(), Some(s.as_str()))
+        }
+        Value::Object(_) => (Some(output), None),
+        _ => return None,
+    };
+    if let Some(env) = envelope {
+        if let Some(ok) = env.get("success").and_then(Value::as_bool) {
+            return Some(!ok);
+        }
+        return env
+            .pointer("/metadata/exit_code")
+            .or_else(|| env.get("exit_code"))
+            .and_then(Value::as_i64)
+            .map(|c| c != 0);
+    }
+    // Plain-text header. Stop at the first other line so command output cannot set the status.
+    for line in text?.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let lower = line.to_ascii_lowercase();
+        for prefix in ["process exited with code ", "exit code: "] {
+            if let Some(code) = lower.strip_prefix(prefix) {
+                return code
+                    .trim_end_matches('.')
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .map(|c| c != 0);
+            }
+        }
+        if !["chunk id:", "wall time:", "original token count:"]
+            .iter()
+            .any(|h| lower.starts_with(h))
+        {
+            return None;
+        }
+    }
+    None
+}
+
+/// `OpenCode` tool blocks carry their own finished state.
+pub(crate) fn tool_block_errored(block: &Value) -> Option<bool> {
+    match block.pointer("/state/status").and_then(Value::as_str)? {
+        "completed" => Some(false),
+        "error" => Some(true),
+        _ => None,
+    }
+}
+
+/// Counted facts about one session. Contains no session text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SessionSignals {
+    /// Messages from the person, without tool results or harness-injected records.
+    pub user_turns: usize,
+    pub tool_calls: usize,
+    /// Tool results that say whether they succeeded. Zero means "unknown", not "no errors".
+    pub tool_results_with_status: usize,
+    pub tool_errors: usize,
+    /// Status of the last tool result that reported one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_tool_errored: Option<bool>,
+    /// Last recognized stop reason. Describes a turn, not whether the task succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_stop_reason: Option<&'static str>,
+}
+
+/// Folds native records into [`SessionSignals`].
+#[derive(Debug, Default)]
+pub struct SignalCounter {
+    signals: SessionSignals,
+    codex_user_events: usize,
+}
+
+impl SignalCounter {
+    pub fn add(&mut self, rec: &Value) {
+        let flag = |k: &str| rec.get(k).and_then(Value::as_bool) == Some(true);
+        if flag("isMeta") || flag("isSidechain") {
+            return;
+        }
+        let s = &mut self.signals;
+        let mut statuses: Vec<bool> = extract_tool_results(rec)
+            .iter()
+            .filter_map(|r| r.errored)
+            .collect();
+        let actions = extract_actions(rec);
+        statuses.extend(actions.iter().filter_map(|a| a.errored));
+        s.tool_calls += actions.len();
+        s.tool_results_with_status += statuses.len();
+        s.tool_errors += statuses.iter().filter(|e| **e).count();
+        s.last_tool_errored = statuses.last().copied().or(s.last_tool_errored);
+
+        if rec.get("type").and_then(Value::as_str) == Some("event_msg")
+            && rec.pointer("/payload/type").and_then(Value::as_str) == Some("user_message")
+        {
+            self.codex_user_events += 1;
+        } else if infer_role(rec) == "user" && !is_pure_tool_result_record(rec) {
+            s.user_turns += 1;
+        }
+        if let StopReason::Known(reason) = stop_reason(rec) {
+            s.last_stop_reason = Some(reason);
+        }
+    }
+
+    #[must_use]
+    pub fn finish(mut self) -> SessionSignals {
+        // Codex repeats each typed message as an event, and its `user` response items also
+        // include injected context. Prefer the events when present.
+        if self.codex_user_events > 0 {
+            self.signals.user_turns = self.codex_user_events;
+        }
+        self.signals
+    }
+}
+
+/// Count signals over JSONL text. Unparseable lines are skipped.
+#[must_use]
+pub fn signals_from_jsonl(text: &str) -> SessionSignals {
+    let mut counter = SignalCounter::default();
+    for rec in text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+    {
+        counter.add(&rec);
+    }
+    counter.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn count(recs: &[Value]) -> SessionSignals {
+        let lines: Vec<String> = recs.iter().map(ToString::to_string).collect();
+        signals_from_jsonl(&lines.join("\n"))
+    }
+
+    #[test]
+    fn native_stop_reasons_map_to_atif_and_are_never_guessed() {
+        for (native, want) in [
+            (json!("end_turn"), StopReason::Known("completed")),
+            (json!("tool_use"), StopReason::Known("tools")),
+            (json!("max_tokens"), StopReason::Known("max_tokens")),
+            (json!("refusal"), StopReason::Known("refused")),
+            (json!("some new reason"), StopReason::Unrecognized),
+            (Value::Null, StopReason::Absent),
+        ] {
+            let rec = json!({"type": "assistant", "message": {"stop_reason": native}});
+            assert_eq!(stop_reason(&rec), want, "{native}");
+        }
+        for (native, want) in [
+            ("toolUse", "tools"),
+            ("aborted", "cancelled"),
+            ("length", "max_tokens"),
+        ] {
+            let rec = json!({"type": "message", "message": {"stopReason": native}});
+            assert_eq!(stop_reason(&rec), StopReason::Known(want));
+        }
+        let aborted = json!({"type": "event_msg", "payload": {"type": "turn_aborted"}});
+        assert_eq!(stop_reason(&aborted), StopReason::Known("cancelled"));
+        let api_error = json!({"type": "assistant", "isApiErrorMessage": true,
+            "message": {"stop_reason": "stop_sequence"}});
+        assert_eq!(stop_reason(&api_error), StopReason::Known("errored"));
+    }
+
+    #[test]
+    fn codex_status_comes_from_the_header_and_not_from_command_output() {
+        for (output, want) in [
+            (
+                json!(
+                    "Chunk ID: a1\nWall time: 0.1 seconds\nProcess exited with code 1\nOutput:\nx"
+                ),
+                Some(true),
+            ),
+            (
+                json!("Exit code: 0\nWall time: 1 seconds\nOutput:\nok"),
+                Some(false),
+            ),
+            (json!("Output:\nProcess exited with code 1"), None),
+            (
+                json!("{\"output\":\"x\",\"metadata\":{\"exit_code\":2}}"),
+                Some(true),
+            ),
+            (
+                json!([{"type": "input_text", "text": "Exit code: 1"}]),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                codex_output_errored(&json!({ "output": output })),
+                want,
+                "{output}"
+            );
+        }
+        assert_eq!(
+            codex_output_errored(&json!({"success": false, "output": "x"})),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn claude_session_counts_people_not_tool_results_or_injected_records() {
+        let result = |id: &str, err: bool| {
+            json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": id, "content": "x", "is_error": err}]}})
+        };
+        let call = |id: &str| {
+            json!({"type": "assistant", "message": {"role": "assistant",
+            "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {}}]}})
+        };
+        let s = count(&[
+            json!({"type": "user", "message": {"role": "user", "content": "Fix it"}}),
+            json!({"type": "user", "isMeta": true, "message": {"role": "user", "content": "injected"}}),
+            call("a"),
+            result("a", true),
+            json!({"type": "user", "message": {"role": "user", "content": "No, the other file"}}),
+            call("b"),
+            result("b", false),
+            json!({"type": "assistant", "message": {"role": "assistant", "stop_reason": "max_tokens",
+                "content": [{"type": "text", "text": "Done, and"}]}}),
+        ]);
+        assert_eq!(
+            s,
+            SessionSignals {
+                user_turns: 2,
+                tool_calls: 2,
+                tool_results_with_status: 2,
+                tool_errors: 1,
+                last_tool_errored: Some(false),
+                last_stop_reason: Some("max_tokens"),
+            }
+        );
+    }
+
+    #[test]
+    fn codex_typed_messages_are_counted_once() {
+        let item = |text: &str| {
+            json!({"type": "response_item", "payload": {"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": text}]}})
+        };
+        let s = count(&[
+            item("<environment_context>"),
+            item("Fix it"),
+            json!({"type": "event_msg", "payload": {"type": "user_message", "message": "Fix it"}}),
+        ]);
+        assert_eq!(s.user_turns, 1);
+        assert_eq!((s.tool_results_with_status, s.last_tool_errored), (0, None));
+    }
+}

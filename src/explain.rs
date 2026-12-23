@@ -62,7 +62,7 @@ pub fn get_explain(topic: ExplainTopic) -> ExplainDoc {
             summary: "Native-primary archival packaging, ATIF v2.0 export, and direct Hugging Face sharing (hosted Trace Collective archive coming soon).",
             points: vec![
                 "envelope-v1 (.tc.tar.zst): BagIt-inspired deterministic tar compressed with zstd -3 --long=27, containing envelope.json, manifest-sha256.txt, and data/m001-primary.jsonl.",
-                "ATIF v2.0 (--atif): optional replaceable .atif.jsonl derivative with colocated actions and first-class modified_fields redaction metadata.",
+                "ATIF v2.0 (--atif): optional replaceable .atif.jsonl derivative with colocated actions and first-class modified_fields redaction metadata. Tool errors and stop reasons come from the source log and stay absent when it has none.",
                 "Hugging Face (default `--target hf`): direct upload to Datasets (`hf://datasets/...`, non-LFS files, private by default with explicit consent flags). Storage Buckets (`hf://buckets/...`) support `--dry-run` planning only until Xet `/batch` upload is implemented.",
                 "Hosted Trace Collective archive (coming soon): `--target tc` / `--target both` is feature-flagged behind `--experimental-tc-server` (or `TC_ENABLE_HOSTED_TARGET=1`) for local/staging testing.",
                 "Public vs. private separation: local review state, pipeline manifests, and source paths never enter envelope-v1 or Hugging Face payloads.",

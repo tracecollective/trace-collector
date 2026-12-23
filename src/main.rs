@@ -162,10 +162,11 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             hermes_db,
             antigravity_dir,
             opencode_db,
+            signals,
             json,
         } => {
             let roots = AllowRoots::try_new(&allow_roots)?;
-            let opts = DiscoverOptions::with_defaults(
+            let mut opts = DiscoverOptions::with_defaults(
                 claude_dir,
                 codex_dir,
                 pi_dir,
@@ -173,6 +174,7 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                 antigravity_dir,
                 opencode_db,
             );
+            opts.signals = signals;
             let report = discover_sessions(&roots, &opts)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);

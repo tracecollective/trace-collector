@@ -6,6 +6,7 @@
 
 use crate::error::CollectorError;
 use crate::harnesses::{antigravity, hermes, opencode, pi};
+use crate::outcome::{SessionSignals, SignalCounter, signals_from_jsonl};
 use crate::provenance::AllowRoots;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -67,6 +68,9 @@ pub struct DiscoveredSession {
     pub size_bytes: u64,
     pub record_count: usize,
     pub cwd_ignored_by_rules: bool,
+    /// Counted outcome facts; present only when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signals: Option<SessionSignals>,
 }
 
 /// Aggregate discovery result.
@@ -87,6 +91,8 @@ pub struct DiscoverOptions {
     pub hermes_db: Option<PathBuf>,
     pub antigravity_dir: Option<PathBuf>,
     pub opencode_db: Option<PathBuf>,
+    /// Read every record of each allowed session and count its outcome facts.
+    pub signals: bool,
 }
 
 impl DiscoverOptions {
@@ -130,6 +136,7 @@ impl DiscoverOptions {
             hermes_db: hermes,
             antigravity_dir: antigravity,
             opencode_db: opencode,
+            signals: false,
         }
     }
 }
@@ -183,6 +190,7 @@ pub fn discover_sessions(
             size_bytes: meta.size_bytes,
             record_count: meta.record_count,
             cwd_ignored_by_rules: cwd_ignored,
+            signals: None,
         });
     }
 
@@ -229,6 +237,13 @@ pub fn discover_sessions(
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
 
+    if opts.signals {
+        // Sessions outside the allowed roots were dropped above and are never read here.
+        for s in &mut sessions {
+            s.signals = read_signals(s, allow_roots);
+        }
+    }
+
     Ok(DiscoveryReport {
         allow_roots: allow_roots
             .paths()
@@ -239,6 +254,28 @@ pub fn discover_sessions(
         skipped_outside_roots,
         sessions,
     })
+}
+
+/// Count outcome facts for one allowed session. `None` when it cannot be read.
+fn read_signals(s: &DiscoveredSession, allow_roots: &AllowRoots) -> Option<SessionSignals> {
+    let id = s.session_id.as_deref();
+    match s.harness {
+        Harness::Hermes => hermes::extract_hermes_session_jsonl(&s.path, id?, allow_roots)
+            .ok()
+            .map(|t| signals_from_jsonl(&t)),
+        Harness::OpenCode => opencode::extract_opencode_session_jsonl(&s.path, id?, allow_roots)
+            .ok()
+            .map(|t| signals_from_jsonl(&t)),
+        _ => {
+            let mut counter = SignalCounter::default();
+            for line in BufReader::new(File::open(&s.path).ok()?).lines() {
+                if let Ok(rec) = serde_json::from_str(&line.ok()?) {
+                    counter.add(&rec);
+                }
+            }
+            Some(counter.finish())
+        }
+    }
 }
 
 struct SessionMeta {
@@ -415,6 +452,24 @@ pub fn format_discovery_table(report: &DiscoveryReport) -> String {
             s.record_count,
             s.size_bytes,
         ));
+        if let Some(x) = &s.signals {
+            let errors = if x.tool_results_with_status == 0 {
+                "unknown".to_owned()
+            } else {
+                format!("{} of {}", x.tool_errors, x.tool_results_with_status)
+            };
+            out.push_str(&format!(
+                "              user turns {}, tool calls {}, tool errors {errors}, last tool {}, last stop {}\n",
+                x.user_turns,
+                x.tool_calls,
+                match x.last_tool_errored {
+                    Some(true) => "failed",
+                    Some(false) => "ok",
+                    None => "unknown",
+                },
+                x.last_stop_reason.unwrap_or("unknown"),
+            ));
+        }
     }
     out
 }
@@ -477,5 +532,45 @@ mod tests {
         assert_eq!(report.sessions.len(), 2);
         assert_eq!(report.sessions[0].harness, Harness::ClaudeCode);
         assert_eq!(report.sessions[1].harness, Harness::Codex);
+    }
+
+    #[test]
+    fn signals_are_opt_in_and_only_read_allowed_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (allowed, other) = (dir.path().join("mine"), dir.path().join("other"));
+        let logs = dir.path().join("claude/p");
+        for d in [&allowed, &other, &logs] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        for (name, cwd) in [("a", &allowed), ("b", &other)] {
+            let user = serde_json::json!({"type": "user", "cwd": cwd,
+                "message": {"role": "user", "content": "PRIVATE-WORDS"}});
+            let agent = serde_json::json!({"type": "assistant", "cwd": cwd,
+                "message": {"role": "assistant", "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "ok"}]}});
+            std::fs::write(
+                logs.join(format!("{name}.jsonl")),
+                format!("{user}\n{agent}\n"),
+            )
+            .expect("write");
+        }
+        let roots = AllowRoots::try_new(std::slice::from_ref(&allowed)).expect("roots");
+        let mut opts = DiscoverOptions {
+            claude_dir: Some(dir.path().join("claude")),
+            ..DiscoverOptions::default()
+        };
+        let plain = discover_sessions(&roots, &opts).expect("discover");
+        assert!(plain.sessions[0].signals.is_none());
+        opts.signals = true;
+        let report = discover_sessions(&roots, &opts).expect("discover");
+        assert_eq!(report.sessions.len(), 1);
+        let got = report.sessions[0].signals.as_ref().expect("signals");
+        assert_eq!(
+            (got.user_turns, got.last_stop_reason),
+            (1, Some("completed"))
+        );
+        let table = format_discovery_table(&report);
+        assert!(table.contains("tool errors unknown"), "{table}");
+        assert!(!table.contains("PRIVATE-WORDS"));
     }
 }

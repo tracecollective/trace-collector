@@ -9,6 +9,7 @@
 //! - Lines 3..N+2: `StepRecord` (`type = "step"`, `trajectory_id`, `step = { ... }`)
 
 use crate::error::CollectorError;
+use crate::outcome::{StopReason, codex_output_errored, stop_reason, tool_block_errored};
 use crate::redactor::{FieldModification, RedactedTrace};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -132,6 +133,8 @@ struct AtifAction {
     action_type: &'static str,
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    errored: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     arguments: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     canonical: Option<Value>,
@@ -149,15 +152,18 @@ enum AtifOutputPart {
     },
 }
 
-struct ExtractedAction {
+pub(crate) struct ExtractedAction {
     source_call_id: Option<String>,
     tool_name: String,
     arguments: Option<Value>,
+    pub(crate) errored: Option<bool>,
 }
 
-struct ExtractedToolResult {
+pub(crate) struct ExtractedToolResult {
     source_call_id: Option<String>,
     text: String,
+    /// `None` when the harness did not say.
+    pub(crate) errored: Option<bool>,
 }
 
 /// Derive a strict ATIF v2.0 `traj-<32-lowercase-hex>` identifier from `envelope_id`.
@@ -191,6 +197,8 @@ pub fn render_atif_v2_jsonl(
     let mut steps: Vec<AtifStep> = Vec::with_capacity(trace.records.len());
     let mut call_index: HashMap<String, (usize, usize)> = HashMap::new();
     let mut next_call_num = 1usize;
+    let mut unlinked_tool_errors = 0usize;
+    let mut unrecognized_stop_reasons = 0usize;
 
     for (rec, mods) in trace
         .records
@@ -214,14 +222,16 @@ pub fn render_atif_v2_jsonl(
                     if !redactions.is_empty() {
                         out_mods.insert("text", AtifFieldMod { redactions });
                     }
-                    steps[step_idx].actions[act_idx]
-                        .output
-                        .push(AtifOutputPart::Text {
-                            text: tr.text.clone(),
-                            modified_fields: out_mods,
-                        });
+                    let action = &mut steps[step_idx].actions[act_idx];
+                    action.output.push(AtifOutputPart::Text {
+                        text: tr.text.clone(),
+                        modified_fields: out_mods,
+                    });
+                    // One action can have several results; any failure marks it.
+                    action.errored = action.errored.max(tr.errored);
                 } else {
                     all_linked = false;
+                    unlinked_tool_errors += usize::from(tr.errored == Some(true));
                 }
             }
             if pure_tool_result && all_linked {
@@ -284,6 +294,7 @@ pub fn render_atif_v2_jsonl(
                 action_id,
                 action_type: "tool",
                 name: act.tool_name,
+                errored: act.errored,
                 arguments: act.arguments,
                 canonical,
                 output: Vec::new(),
@@ -291,10 +302,14 @@ pub fn render_atif_v2_jsonl(
         }
 
         let stop_reason = if effective_source == "agent" {
-            if actions.is_empty() {
-                Some("completed")
-            } else {
-                Some("tools")
+            match stop_reason(rec) {
+                StopReason::Known(reason) => Some(reason),
+                StopReason::Unrecognized => {
+                    unrecognized_stop_reasons += 1;
+                    None
+                }
+                // A tool call implies the turn stopped for tools. Nothing implies success.
+                StopReason::Absent => (!actions.is_empty()).then_some("tools"),
             }
         } else {
             None
@@ -333,6 +348,8 @@ pub fn render_atif_v2_jsonl(
             "redaction_applied": !trace.omissions.is_empty(),
             "opaque_ciphertext_policy": trace.opaque_ciphertext_policy.as_str(),
             "omissions": &trace.omissions,
+            "unlinked_tool_errors": unlinked_tool_errors,
+            "unrecognized_stop_reasons": unrecognized_stop_reasons,
         }),
     );
 
@@ -462,7 +479,7 @@ fn extract_non_tool_result_text(rec: &Value) -> Option<String> {
     None
 }
 
-fn is_pure_tool_result_record(rec: &Value) -> bool {
+pub(crate) fn is_pure_tool_result_record(rec: &Value) -> bool {
     if let Some(pt) = rec.pointer("/payload/type").and_then(Value::as_str)
         && matches!(pt, "function_call_output" | "custom_tool_call_output")
     {
@@ -484,7 +501,7 @@ fn is_pure_tool_result_record(rec: &Value) -> bool {
     false
 }
 
-fn extract_tool_results(rec: &Value) -> Vec<ExtractedToolResult> {
+pub(crate) fn extract_tool_results(rec: &Value) -> Vec<ExtractedToolResult> {
     let mut out = Vec::new();
     // 1. Codex function_call_output / custom_tool_call_output
     if let Some(pt) = rec.pointer("/payload/type").and_then(Value::as_str)
@@ -501,6 +518,7 @@ fn extract_tool_results(rec: &Value) -> Vec<ExtractedToolResult> {
         out.push(ExtractedToolResult {
             source_call_id: cid,
             text: parts.join("\n"),
+            errored: rec.get("payload").and_then(codex_output_errored),
         });
         return out;
     }
@@ -525,6 +543,7 @@ fn extract_tool_results(rec: &Value) -> Vec<ExtractedToolResult> {
         out.push(ExtractedToolResult {
             source_call_id: cid,
             text: parts.join("\n"),
+            errored: rec.pointer("/message/isError").and_then(Value::as_bool),
         });
         return out;
     }
@@ -552,6 +571,7 @@ fn extract_tool_results(rec: &Value) -> Vec<ExtractedToolResult> {
                     out.push(ExtractedToolResult {
                         source_call_id: cid,
                         text: parts.join("\n"),
+                        errored: item.get("is_error").and_then(Value::as_bool),
                     });
                 }
             }
@@ -568,7 +588,7 @@ fn map_role_to_atif_source(role: &str) -> &'static str {
     }
 }
 
-fn infer_role(rec: &Value) -> String {
+pub(crate) fn infer_role(rec: &Value) -> String {
     for ptr in ["/role", "/message/role", "/payload/role", "/data/role"] {
         if let Some(r) = rec.pointer(ptr).and_then(Value::as_str) {
             return normalize_role(r);
@@ -758,7 +778,7 @@ fn extract_block_text(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn extract_actions(rec: &Value) -> Vec<ExtractedAction> {
+pub(crate) fn extract_actions(rec: &Value) -> Vec<ExtractedAction> {
     let mut actions = Vec::new();
     for (name_ptr, arg_ptr, id_ptr) in [
         ("/payload/name", "/payload/arguments", "/payload/call_id"),
@@ -781,6 +801,7 @@ fn extract_actions(rec: &Value) -> Vec<ExtractedAction> {
                 source_call_id,
                 tool_name: name.to_owned(),
                 arguments: args,
+                errored: None,
             });
         }
     }
@@ -808,6 +829,7 @@ fn extract_actions(rec: &Value) -> Vec<ExtractedAction> {
                         source_call_id,
                         tool_name: name.to_owned(),
                         arguments: args,
+                        errored: tool_block_errored(item),
                     });
                 }
             }
@@ -838,6 +860,7 @@ fn extract_tool_calls_actions(val: &Value, actions: &mut Vec<ExtractedAction>) {
                         source_call_id: extract_tool_call_id(item),
                         tool_name: name.to_owned(),
                         arguments: extract_tool_call_args(item),
+                        errored: None,
                     });
                 }
             }
@@ -853,6 +876,7 @@ fn extract_tool_calls_actions(val: &Value, actions: &mut Vec<ExtractedAction>) {
                             source_call_id: extract_tool_call_id(item),
                             tool_name: name.to_owned(),
                             arguments: extract_tool_call_args(item),
+                            errored: None,
                         });
                     }
                 }
@@ -974,6 +998,93 @@ mod tests {
             .map(|l| serde_json::from_str(l).expect("parse step"))
             .collect();
         (meta, traj, steps)
+    }
+
+    fn export_steps(recs: &[Value]) -> (String, Vec<Value>) {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).expect("mkdir");
+        let path = root.join("session.jsonl");
+        let lines: Vec<String> = recs
+            .iter()
+            .map(|r| {
+                let mut r = r.clone();
+                r["cwd"] = root.display().to_string().into();
+                r.to_string()
+            })
+            .collect();
+        fs::write(&path, lines.join("\n")).expect("write");
+        let trace = redact_jsonl(
+            &lines.join("\n"),
+            &path,
+            &AllowRoots::try_new(std::slice::from_ref(&root)).expect("roots"),
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("redact");
+        let (meta, traj, steps) =
+            parse_atif_lines(&render_atif_v2_jsonl(&trace, "env-test").expect("render"));
+        (format!("{meta}{traj}"), steps)
+    }
+
+    #[test]
+    fn atif_export_keeps_tool_errors_and_never_invents_a_status() {
+        let mut recs = vec![
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": "Run them"}}),
+        ];
+        for (id, flag) in [("a", Some(true)), ("b", Some(false)), ("c", None)] {
+            recs.push(serde_json::json!({"type": "assistant", "message": {"role": "assistant",
+                "content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": "x"}}]}}));
+            let mut block =
+                serde_json::json!({"type": "tool_result", "tool_use_id": id, "content": "out"});
+            if let Some(f) = flag {
+                block["is_error"] = f.into();
+            }
+            recs.push(
+                serde_json::json!({"type": "user", "message": {"role": "user", "content": [block]}}),
+            );
+        }
+        recs.push(serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "orphan", "content": "out", "is_error": true}]}}));
+        let (head, steps) = export_steps(&recs);
+        let actions: Vec<&Value> = steps
+            .iter()
+            .filter_map(|s| s["step"]["actions"].as_array())
+            .flatten()
+            .collect();
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[0]["errored"], true);
+        assert_eq!(actions[1]["errored"], false);
+        assert!(actions[2].get("errored").is_none());
+        assert!(head.contains("\"unlinked_tool_errors\":1"), "{head}");
+    }
+
+    #[test]
+    fn atif_export_keeps_native_stop_reasons_and_never_invents_completion() {
+        for (native, want, unrecognized) in [
+            (serde_json::json!("end_turn"), Some("completed"), 0),
+            (serde_json::json!("max_tokens"), Some("max_tokens"), 0),
+            (serde_json::json!("refusal"), Some("refused"), 0),
+            (Value::Null, None, 0),
+            (serde_json::json!("mystery-value"), None, 1),
+        ] {
+            let (head, steps) = export_steps(&[
+                serde_json::json!({"type": "user", "message": {"role": "user", "content": "Go"}}),
+                serde_json::json!({"type": "assistant", "message": {"role": "assistant",
+                    "stop_reason": native, "content": [{"type": "text", "text": "Here is"}]}}),
+            ]);
+            let last = &steps.last().expect("step")["step"];
+            assert_eq!(last["source"], "agent");
+            assert_eq!(
+                last.get("stop_reason").and_then(Value::as_str),
+                want,
+                "{native}"
+            );
+            assert!(head.contains(&format!("\"unrecognized_stop_reasons\":{unrecognized}")));
+            assert!(!head.contains("mystery-value"));
+        }
     }
 
     #[test]

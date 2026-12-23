@@ -275,6 +275,7 @@ fn discover_table_sessions(
             size_bytes: db_size,
             record_count: msg_count + 1,
             cwd_ignored_by_rules: cwd_ignored,
+            signals: None,
         });
     }
 
