@@ -65,10 +65,15 @@ pub fn stop_reason(rec: &Value) -> StopReason {
 
 /// Whether a Codex tool output reports failure, from its explicit `success` flag or exit code.
 pub(crate) fn codex_output_errored(payload: &Value) -> Option<bool> {
-    if let Some(ok) = payload.get("success").and_then(Value::as_bool) {
-        return Some(!ok);
+    // A failure anywhere wins: an outer success can wrap a command that failed.
+    let inner = payload.get("output").and_then(codex_result_errored);
+    match payload.get("success").and_then(Value::as_bool) {
+        Some(ok) => Some(!ok || inner == Some(true)),
+        None => inner,
     }
-    let output = payload.get("output")?;
+}
+
+fn codex_result_errored(output: &Value) -> Option<bool> {
     let parsed;
     let (envelope, text) = match output {
         Value::String(s) => {
@@ -82,14 +87,15 @@ pub(crate) fn codex_output_errored(payload: &Value) -> Option<bool> {
         _ => return None,
     };
     if let Some(env) = envelope {
-        if let Some(ok) = env.get("success").and_then(Value::as_bool) {
-            return Some(!ok);
-        }
-        return env
+        let failed = env
             .pointer("/metadata/exit_code")
             .or_else(|| env.get("exit_code"))
             .and_then(Value::as_i64)
             .map(|c| c != 0);
+        return match env.get("success").and_then(Value::as_bool) {
+            Some(ok) => Some(!ok || failed == Some(true)),
+            None => failed,
+        };
     }
     // Plain-text header. Stop at the first other line so command output cannot set the status.
     for line in text?.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -130,20 +136,21 @@ fn codex_script_errored(parts: &[Value]) -> Option<bool> {
         return None;
     }
     let mut errored = None;
+    let mut unresolved = false;
     for value in texts.filter_map(|t| serde_json::from_str::<Value>(t).ok()) {
         let results = match &value {
             Value::Array(items) => items.as_slice(),
             other => std::slice::from_ref(other),
         };
-        for code in results
-            .iter()
-            .filter(|r| r.get("output").is_some())
-            .filter_map(|r| r.get("exit_code").and_then(Value::as_i64))
-        {
-            errored = errored.max(Some(code != 0));
+        for result in results.iter().filter(|r| r.get("output").is_some()) {
+            match result.get("exit_code").and_then(Value::as_i64) {
+                Some(code) => errored = errored.max(Some(code != 0)),
+                None => unresolved = true,
+            }
         }
     }
-    errored
+    // A command still running could yet fail, so its finished neighbours do not prove success.
+    errored.filter(|failed| *failed || !unresolved)
 }
 
 /// `OpenCode` tool blocks carry their own finished state.
@@ -324,10 +331,20 @@ mod tests {
                 "{output}"
             );
         }
-        assert_eq!(
-            codex_output_errored(&json!({"success": false, "output": "x"})),
-            Some(true)
-        );
+        for (payload, want) in [
+            (json!({"success": false, "output": "x"}), true),
+            (json!({"success": true, "output": "x"}), false),
+            (
+                json!({"success": true, "output": "Exit code: 1\nOutput:\nx"}),
+                true,
+            ),
+            (
+                json!({"output": {"success": true, "exit_code": 2, "output": "x"}}),
+                true,
+            ),
+        ] {
+            assert_eq!(codex_output_errored(&payload), Some(want), "{payload}");
+        }
     }
 
     #[test]
@@ -346,6 +363,20 @@ mod tests {
                 Some(true),
             ),
             (vec![done, "Script failed"], None),
+            (
+                vec![
+                    done,
+                    r#"[{"exit_code":0,"output":"x"},{"session_id":7,"output":"y"}]"#,
+                ],
+                None,
+            ),
+            (
+                vec![
+                    done,
+                    r#"[{"exit_code":1,"output":"x"},{"session_id":7,"output":"y"}]"#,
+                ],
+                Some(true),
+            ),
             (vec!["Script running with cell ID 1"], None),
         ] {
             let output: Vec<Value> = parts
