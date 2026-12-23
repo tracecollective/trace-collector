@@ -78,6 +78,7 @@ pub(crate) fn codex_output_errored(payload: &Value) -> Option<bool> {
             (parsed.as_ref(), Some(s.as_str()))
         }
         Value::Object(_) => (Some(output), None),
+        Value::Array(parts) => return codex_script_errored(parts),
         _ => return None,
     };
     if let Some(env) = envelope {
@@ -111,6 +112,38 @@ pub(crate) fn codex_output_errored(payload: &Value) -> Option<bool> {
         }
     }
     None
+}
+
+/// Codex script output: a status part, then one part per value the script printed.
+///
+/// "Script completed" only says the script ran. A command inside may still have failed,
+/// so the result is known only when a printed command result carries its exit code.
+fn codex_script_errored(parts: &[Value]) -> Option<bool> {
+    let mut texts = parts
+        .iter()
+        .filter_map(|p| p.get("text").and_then(Value::as_str));
+    let status = texts.next()?.trim_start();
+    if status.starts_with("Script failed") {
+        return Some(true);
+    }
+    if !status.starts_with("Script completed") {
+        return None;
+    }
+    let mut errored = None;
+    for value in texts.filter_map(|t| serde_json::from_str::<Value>(t).ok()) {
+        let results = match &value {
+            Value::Array(items) => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        for code in results
+            .iter()
+            .filter(|r| r.get("output").is_some())
+            .filter_map(|r| r.get("exit_code").and_then(Value::as_i64))
+        {
+            errored = errored.max(Some(code != 0));
+        }
+    }
+    errored
 }
 
 /// `OpenCode` tool blocks carry their own finished state.
@@ -271,6 +304,36 @@ mod tests {
             codex_output_errored(&json!({"success": false, "output": "x"})),
             Some(true)
         );
+    }
+
+    #[test]
+    fn codex_script_completion_does_not_hide_or_invent_a_command_result() {
+        let done = "Script completed\nWall time 1.0 seconds\nOutput:\n";
+        let failed = "Script failed\nWall time 1.0 seconds\nOutput:\n";
+        for (parts, want) in [
+            (vec![failed, "TypeError"], Some(true)),
+            (vec![done, "plain text"], None),
+            (vec![done, r#"{"exit_code":0,"output":"ok"}"#], Some(false)),
+            (
+                vec![
+                    done,
+                    r#"[{"exit_code":1,"output":"x"},{"exit_code":0,"output":"y"}]"#,
+                ],
+                Some(true),
+            ),
+            (vec![done, "Script failed"], None),
+            (vec!["Script running with cell ID 1"], None),
+        ] {
+            let output: Vec<Value> = parts
+                .iter()
+                .map(|t| json!({"type": "input_text", "text": t}))
+                .collect();
+            assert_eq!(
+                codex_output_errored(&json!({ "output": output })),
+                want,
+                "{parts:?}"
+            );
+        }
     }
 
     #[test]
