@@ -74,6 +74,14 @@ struct AtifTrajectoryBody<'a> {
 #[derive(Debug, Serialize)]
 struct AtifAgent<'a> {
     name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<AtifModelMetadata>,
+}
+
+/// Official ATIF v2.0 `ModelMetadata` (mapped to `agent.model_name` / `step.model_name` on v1 downgrade).
+#[derive(Debug, Clone, Serialize)]
+struct AtifModelMetadata {
+    name: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -93,6 +101,8 @@ struct AtifStepRecord<'a> {
 struct AtifStep {
     step_id: usize,
     source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<AtifModelMetadata>,
     content: Vec<AtifContentPart>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     actions: Vec<AtifAction>,
@@ -199,12 +209,20 @@ pub fn render_atif_v2_jsonl(
     let mut next_call_num = 1usize;
     let mut unlinked_tool_errors = 0usize;
     let mut unrecognized_stop_reasons = 0usize;
+    let mut trajectory_model: Option<AtifModelMetadata> = None;
 
     for (rec, mods) in trace
         .records
         .iter()
         .zip(trace.per_record_modifications.iter())
     {
+        let record_model = extract_record_model_name(rec).map(|name| AtifModelMetadata { name });
+        if trajectory_model.is_none()
+            && let Some(model) = record_model.as_ref()
+        {
+            trajectory_model = Some(model.clone());
+        }
+
         // Attach any `tool_result` / `function_call_output` blocks to their matching prior action.
         // For mixed records (e.g. Claude `user` message containing BOTH `tool_result` AND `text`),
         // attach the `tool_result` outputs to their actions AND still emit a `user` step for the
@@ -315,9 +333,16 @@ pub fn render_atif_v2_jsonl(
             None
         };
 
+        let step_model = if effective_source == "agent" {
+            record_model
+        } else {
+            None
+        };
+
         steps.push(AtifStep {
             step_id: this_step_idx + 1,
             source: effective_source,
+            model: step_model,
             content: content_parts,
             actions,
             stop_reason,
@@ -363,7 +388,10 @@ pub fn render_atif_v2_jsonl(
                     record_type: "trajectory",
                     trajectory_id: &trajectory_id,
                     trajectory: AtifTrajectoryHeader {
-                        agent: AtifAgent { name: harness_name },
+                        agent: AtifAgent {
+                            name: harness_name,
+                            model: trajectory_model.clone(),
+                        },
                         step_count,
                         first_step_id: 1,
                     },
@@ -377,7 +405,10 @@ pub fn render_atif_v2_jsonl(
         record_type: "trajectory",
         trajectory_id: &trajectory_id,
         trajectory: AtifTrajectoryBody {
-            agent: AtifAgent { name: harness_name },
+            agent: AtifAgent {
+                name: harness_name,
+                model: trajectory_model,
+            },
             step_count,
             first_step_id: 1,
             final_metrics: AtifFinalMetrics {
@@ -402,6 +433,105 @@ pub fn render_atif_v2_jsonl(
         out.push('\n');
     }
     Ok(out)
+}
+
+const MAX_MODEL_NAME_LEN: usize = 128;
+
+/// Native JSON Pointer locations where supported harnesses record a model identifier.
+const MODEL_NAME_POINTERS: &[&str] = &[
+    "/message/model",
+    "/message/modelId",
+    "/message/modelID",
+    "/message/model_id",
+    "/payload/model",
+    "/payload/collaboration_mode/settings/model",
+    "/payload/info/model",
+    "/turn_context/model",
+    "/data/modelID",
+    "/data/modelId",
+    "/data/model_id",
+    "/data/model/modelID",
+    "/data/model/modelId",
+    "/data/model/id",
+    "/data/model/name",
+    "/data/model",
+    "/session/model",
+    "/session/model_name",
+    "/session/modelID",
+    "/session/modelId",
+    "/session/model_id",
+    "/metadata/model",
+    "/metadata/model_name",
+    "/metadata/modelId",
+    "/metadata/model_id",
+    "/model",
+    "/model_name",
+    "/modelId",
+    "/modelID",
+    "/model_id",
+];
+
+/// Extract and strictly validate a model identifier from an untrusted trace record.
+/// Returns `None` (fail-closed) when absent or when the value fails privacy/format checks.
+fn extract_record_model_name(rec: &Value) -> Option<String> {
+    for ptr in MODEL_NAME_POINTERS {
+        if let Some(raw) = rec.pointer(ptr).and_then(Value::as_str)
+            && let Some(valid) = sanitize_model_name(raw)
+        {
+            return Some(valid);
+        }
+    }
+    None
+}
+
+/// Validate an untrusted candidate model name fail-closed before emitting into ATIF.
+///
+/// Accepts only short (`<= 128` bytes), single-token ASCII model identifiers
+/// (`[A-Za-z0-9._:/-]`, at most 2 `/` separators, no leading/trailing path delimiters,
+/// no control characters, no URL/traversal/drive-path/email/redaction-marker shapes)
+/// that also pass [`crate::redactor::is_safe_metadata_identifier`] (zero deterministic
+/// secret/PII rule matches).
+fn sanitize_model_name(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_MODEL_NAME_LEN {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let first = *bytes.first()?;
+    let last = *bytes.last()?;
+    if !first.is_ascii_alphanumeric()
+        || matches!(last, b'/' | b'.' | b':')
+        || !bytes.iter().any(u8::is_ascii_alphabetic)
+    {
+        return None;
+    }
+    if trimmed.contains("://")
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || (bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"file:"))
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/')
+    {
+        return None;
+    }
+    if bytes.iter().filter(|&&b| b == b'/').count() > 2 {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
+    {
+        return None;
+    }
+    if !crate::redactor::is_safe_metadata_identifier(trimmed) {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 /// Aggregate redaction metadata ONLY when the visible rendered text actually
@@ -1766,5 +1896,346 @@ mod tests {
                 .get("modified_fields")
                 .is_none()
         );
+    }
+
+    fn export_atif_parsed(recs: &[Value]) -> (Value, Value, Vec<Value>, String) {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).expect("mkdir");
+        let path = root.join("session.jsonl");
+        let lines: Vec<String> = recs
+            .iter()
+            .map(|r| {
+                let mut r = r.clone();
+                if r.get("cwd").is_none() && r.pointer("/payload/cwd").is_none() {
+                    r["cwd"] = root.display().to_string().into();
+                }
+                r.to_string()
+            })
+            .collect();
+        let raw = lines.join("\n") + "\n";
+        fs::write(&path, &raw).expect("write");
+        let trace = redact_jsonl(
+            &raw,
+            &path,
+            &AllowRoots::try_new(std::slice::from_ref(&root)).expect("roots"),
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("redact");
+        let rendered = render_atif_v2_jsonl(&trace, "env-model-test").expect("render");
+        let (meta, traj, steps) = parse_atif_lines(&rendered);
+        (meta, traj, steps, rendered)
+    }
+
+    #[test]
+    fn atif_export_populates_agent_and_step_model_across_all_harnesses() {
+        // 1. Claude Code (`message.model`, skipping `<synthetic>` fallback)
+        let (meta, traj, steps, _) = export_atif_parsed(&[
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "cc-model",
+                "message": {"role": "user", "content": "Fix the bug"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "cc-model",
+                "message": {
+                    "role": "assistant",
+                    "model": "<synthetic>",
+                    "content": [{"type": "text", "text": "Synthetic notice"}]
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "cc-model",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-20250514",
+                    "content": [{"type": "text", "text": "Patching now"}]
+                }
+            }),
+        ]);
+        assert_eq!(
+            meta["meta"]["manifest"]["trajectories"][0]["trajectory"]["agent"]["model"]["name"],
+            "claude-sonnet-4-20250514"
+        );
+        assert_eq!(
+            traj["trajectory"]["agent"]["model"]["name"],
+            "claude-sonnet-4-20250514"
+        );
+        assert!(steps[0]["step"].get("model").is_none());
+        assert!(steps[1]["step"].get("model").is_none());
+        assert_eq!(
+            steps[2]["step"]["model"]["name"],
+            "claude-sonnet-4-20250514"
+        );
+
+        // 2. Codex (`turn_context` `payload.model`, plus nested collaboration_mode.settings.model)
+        let (meta, traj, steps, _) = export_atif_parsed(&[
+            serde_json::json!({
+                "type": "turn_context",
+                "payload": {"model": "gpt-5.4"}
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Done"}]
+                }
+            }),
+        ]);
+        assert_eq!(
+            meta["meta"]["manifest"]["trajectories"][0]["trajectory"]["agent"]["model"]["name"],
+            "gpt-5.4"
+        );
+        assert_eq!(traj["trajectory"]["agent"]["model"]["name"], "gpt-5.4");
+        // System `turn_context` step must NOT emit `step.model` (only agent steps carry it).
+        assert!(steps[0]["step"].get("model").is_none());
+
+        let (_, traj_collab, _, _) = export_atif_parsed(&[serde_json::json!({
+            "type": "turn_context",
+            "payload": {
+                "model": "",
+                "collaboration_mode": {"settings": {"model": "o3-mini"}}
+            }
+        })]);
+        assert_eq!(
+            traj_collab["trajectory"]["agent"]["model"]["name"],
+            "o3-mini"
+        );
+
+        let (_, traj_info, _, _) = export_atif_parsed(&[serde_json::json!({
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": {"model": "gpt-5.4-codex"}}
+        })]);
+        assert_eq!(
+            traj_info["trajectory"]["agent"]["model"]["name"],
+            "gpt-5.4-codex"
+        );
+
+        // 3. Pi (`model_change` `modelId` and `message.model`)
+        let (_, traj_pi_change, steps_pi, _) = export_atif_parsed(&[
+            serde_json::json!({"type": "session", "version": 3, "id": "pi-1"}),
+            serde_json::json!({"type": "model_change", "provider": "anthropic", "modelId": "claude-sonnet-4-5"}),
+            serde_json::json!({
+                "type": "message",
+                "id": "m1",
+                "parentId": null,
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-opus-4-6",
+                    "content": [{"type": "text", "text": "Checked"}]
+                }
+            }),
+        ]);
+        assert_eq!(
+            traj_pi_change["trajectory"]["agent"]["model"]["name"],
+            "claude-sonnet-4-5"
+        );
+        assert!(steps_pi[1]["step"].get("model").is_none());
+        assert_eq!(steps_pi[2]["step"]["model"]["name"], "claude-opus-4-6");
+
+        // 4. Hermes (`hermes_session` `session.model`)
+        let (_, traj_hermes, _, _) = export_atif_parsed(&[
+            serde_json::json!({
+                "type": "hermes_session",
+                "harness": "hermes",
+                "session_id": "h-1",
+                "session": {"id": "h-1", "model": "anthropic/claude-sonnet-4-20250514"}
+            }),
+            serde_json::json!({
+                "type": "message",
+                "harness": "hermes",
+                "session_id": "h-1",
+                "role": "assistant",
+                "content": "Ready"
+            }),
+        ]);
+        assert_eq!(
+            traj_hermes["trajectory"]["agent"]["model"]["name"],
+            "anthropic/claude-sonnet-4-20250514"
+        );
+
+        // 5. OpenCode (`data.modelID`, `data.model.modelID`, and `data.model`)
+        let (_, traj_oc_v1, steps_oc_v1, _) = export_atif_parsed(&[
+            serde_json::json!({
+                "type": "opencode_session",
+                "harness": "opencode",
+                "session_id": "oc-1"
+            }),
+            serde_json::json!({
+                "type": "message",
+                "harness": "opencode",
+                "session_id": "oc-1",
+                "role": "assistant",
+                "data": {"role": "assistant", "modelID": "claude-sonnet-4-20250514", "text": "Hi"}
+            }),
+        ]);
+        assert_eq!(
+            traj_oc_v1["trajectory"]["agent"]["model"]["name"],
+            "claude-sonnet-4-20250514"
+        );
+        assert_eq!(
+            steps_oc_v1[1]["step"]["model"]["name"],
+            "claude-sonnet-4-20250514"
+        );
+
+        let (_, traj_oc_nested, _, _) = export_atif_parsed(&[serde_json::json!({
+            "type": "message",
+            "harness": "opencode",
+            "session_id": "oc-2",
+            "role": "user",
+            "data": {"role": "user", "model": {"providerID": "openai", "modelID": "openai/gpt-5.4"}, "text": "Go"}
+        })]);
+        assert_eq!(
+            traj_oc_nested["trajectory"]["agent"]["model"]["name"],
+            "openai/gpt-5.4"
+        );
+
+        // 6. Antigravity (`metadata.model` and top-level `model`)
+        let (_, traj_ag, steps_ag, _) = export_atif_parsed(&[serde_json::json!({
+            "conversation_id": "conv-ag-m",
+            "role": "assistant",
+            "metadata": {"model": "gemini-2.5-pro"},
+            "content": "Analyzed"
+        })]);
+        assert_eq!(
+            traj_ag["trajectory"]["agent"]["model"]["name"],
+            "gemini-2.5-pro"
+        );
+        assert_eq!(steps_ag[0]["step"]["model"]["name"], "gemini-2.5-pro");
+
+        // 7. Absent model omits `agent.model` and `step.model` cleanly
+        let (meta_none, traj_none, steps_none, _) = export_atif_parsed(&[serde_json::json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "No model recorded"}]}
+        })]);
+        assert!(
+            meta_none["meta"]["manifest"]["trajectories"][0]["trajectory"]["agent"]
+                .get("model")
+                .is_none()
+        );
+        assert!(traj_none["trajectory"]["agent"].get("model").is_none());
+        assert!(steps_none[0]["step"].get("model").is_none());
+    }
+
+    #[test]
+    fn atif_export_rejects_untrusted_model_names_fail_closed() {
+        let synthetic_ant = format!("{}-{}", "sk-ant-api03", "abcdefghijklmnopqrstuvwxyz123456");
+        let synthetic_ghp = format!("{}_{}", "ghp", "abcdefghijklmnopqrstuvwxyz123456");
+        let synthetic_aws = format!("{}{}", "AKIAIOSFODNN7", "EXAMPLE1");
+        let overlong = "a".repeat(129);
+        let synthetic_posix_path = format!("/{}/alice/models/llama.gguf", "home");
+        let synthetic_win_path = format!("C:/{}/alice/model", "Users");
+        let synthetic_private_path = format!("/{}/alice/models/private.gguf", "home");
+
+        let untrusted_candidates: Vec<&str> = vec![
+            "",
+            "   ",
+            "<synthetic>",
+            "[REDACTED:EMAIL]",
+            "[REDACTED:SECRET_TOKEN]",
+            "[OMITTED:opaque_ciphertext]",
+            &synthetic_ant,
+            &synthetic_ghp,
+            &synthetic_aws,
+            "alice@example.com",
+            "https://evil.example/v1/model",
+            "file:///etc/passwd",
+            "file:/etc/passwd",
+            &synthetic_posix_path,
+            "./models/local",
+            "../secret/model",
+            &synthetic_win_path,
+            "a/b/c/d/too-deep",
+            "claude-sonnet\ninjected",
+            "claude-sonnet\r",
+            "claude-sonnet\0null",
+            "claude sonnet with spaces",
+            "198.51.100.42",
+            "20260101",
+            &overlong,
+        ];
+
+        for bad in &untrusted_candidates {
+            assert_eq!(
+                sanitize_model_name(bad),
+                None,
+                "untrusted model candidate MUST be rejected fail-closed: {bad:?}"
+            );
+        }
+
+        // Verify valid provider/router/versioned model IDs pass.
+        for good in [
+            "claude-sonnet-4-20250514",
+            "anthropic/claude-sonnet-4-20250514",
+            "openrouter/anthropic/claude-sonnet-4",
+            "us.anthropic.claude-sonnet-4-20250514-v1:0",
+            "openai/gpt-oss-120b:free",
+            "gpt-5.4",
+            "gemini-2.5-pro",
+            "  qwen2.5-coder:32b  ",
+        ] {
+            assert_eq!(
+                sanitize_model_name(good).as_deref(),
+                Some(good.trim()),
+                "valid model ID should pass: {good:?}"
+            );
+        }
+
+        // End-to-end check: even if raw untrusted values sit directly inside `RedactedTrace`
+        // (defense-in-depth independent of upstream redaction), ATIF omits `agent.model` and
+        // `step.model` and never leaks any untrusted candidate into the output.
+        for bad in [
+            synthetic_ant.as_str(),
+            "alice@example.com",
+            synthetic_private_path.as_str(),
+            "https://internal.corp/model",
+            "claude-sonnet\n{\"injected\":true}",
+        ] {
+            let synthetic_trace = RedactedTrace {
+                harness: crate::discover::Harness::ClaudeCode,
+                records: vec![serde_json::json!({
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "model": bad,
+                        "content": [{"type": "text", "text": "Hello"}]
+                    }
+                })],
+                per_record_modifications: vec![BTreeMap::new()],
+                omissions: BTreeMap::new(),
+                held_for_review: false,
+                opaque_ciphertext_policy: OpaqueCiphertextPolicy::Omit,
+                detector_name: "rules-only",
+                verified_model_revision: None,
+                scanned_string_leaves: 0,
+            };
+            let rendered =
+                render_atif_v2_jsonl(&synthetic_trace, "env-untrusted").expect("render atif");
+            let (meta, traj, steps) = parse_atif_lines(&rendered);
+            assert!(
+                meta["meta"]["manifest"]["trajectories"][0]["trajectory"]["agent"]
+                    .get("model")
+                    .is_none(),
+                "manifest agent.model must be omitted for {bad:?}"
+            );
+            assert!(
+                traj["trajectory"]["agent"].get("model").is_none(),
+                "trajectory agent.model must be omitted for {bad:?}"
+            );
+            assert!(
+                steps[0]["step"].get("model").is_none(),
+                "step.model must be omitted for {bad:?}"
+            );
+            assert!(
+                !rendered.contains(bad),
+                "untrusted model value {bad:?} leaked into ATIF output: {rendered}"
+            );
+        }
     }
 }
