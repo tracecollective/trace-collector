@@ -259,6 +259,7 @@ impl TokenHead {
         let w_shape = st.shape_of("weight").context("head.safetensors missing 'weight'")?;
         anyhow::ensure!(w_shape.len() == 2, "weight must be 2D, got {w_shape:?}");
         let (num_tags, in_dim) = (w_shape[0], w_shape[1]);
+        anyhow::ensure!(in_dim > 0, "weight in_dim must be > 0");
         let weight = st.weights_f32("weight", &[num_tags, in_dim])?;
         let bias = st.weights_f32("bias", &[num_tags])?;
         Ok(Self { num_tags, in_dim, weight, bias })
@@ -266,13 +267,141 @@ impl TokenHead {
 
     /// Compute `[t, num_tags]` logits from `[t, in_dim]` per-token hidden states.
     pub fn logits(&self, token_hidden: &[f32]) -> Vec<f32> {
-        assert!(token_hidden.len().is_multiple_of(self.in_dim), "token_hidden length must be a multiple of {}", self.in_dim);
+        assert!(self.in_dim > 0, "TokenHead in_dim must be > 0");
+        assert_eq!(
+            self.bias.len(),
+            self.num_tags,
+            "TokenHead bias length {} must match num_tags {}",
+            self.bias.len(),
+            self.num_tags
+        );
+        assert!(
+            token_hidden.len().is_multiple_of(self.in_dim),
+            "token_hidden length must be a multiple of {}",
+            self.in_dim
+        );
         let t = token_hidden.len() / self.in_dim;
         let mut out = vec![0.0f32; t * self.num_tags];
-        for (row, dst) in token_hidden.chunks_exact(self.in_dim).zip(out.chunks_exact_mut(self.num_tags)) {
+        if t == 0 || self.num_tags == 0 {
+            return out;
+        }
+        gemm_serial(
+            t,
+            self.num_tags,
+            self.in_dim,
+            token_hidden,
+            self.in_dim,
+            &self.weight,
+            self.in_dim,
+            &mut out,
+            self.num_tags,
+            false,
+        );
+        for dst in out.chunks_exact_mut(self.num_tags) {
+            for (o, &b) in dst.iter_mut().zip(self.bias.iter()) {
+                *o += b;
+            }
+        }
+        out
+    }
+
+    /// Compute `[t]` argmax tag indices directly from `[t, in_dim]` per-token hidden states.
+    pub fn argmax(&self, token_hidden: &[f32]) -> Vec<u32> {
+        assert!(self.in_dim > 0, "TokenHead in_dim must be > 0");
+        assert_eq!(
+            self.bias.len(),
+            self.num_tags,
+            "TokenHead bias length {} must match num_tags {}",
+            self.bias.len(),
+            self.num_tags
+        );
+        assert!(
+            token_hidden.len().is_multiple_of(self.in_dim),
+            "token_hidden length must be a multiple of {}",
+            self.in_dim
+        );
+        let t = token_hidden.len() / self.in_dim;
+        if t == 0 {
+            return Vec::new();
+        }
+        if self.num_tags == 0 {
+            return vec![0; t];
+        }
+        const BLOCK_T: usize = 32;
+        let block_rows = t.min(BLOCK_T);
+        let mut scratch = vec![0.0f32; block_rows * self.num_tags];
+        let mut tags = Vec::with_capacity(t);
+
+        for chunk in token_hidden.chunks(BLOCK_T * self.in_dim) {
+            let rows = chunk.len() / self.in_dim;
+            let buf = &mut scratch[..rows * self.num_tags];
+            gemm_serial(
+                rows,
+                self.num_tags,
+                self.in_dim,
+                chunk,
+                self.in_dim,
+                &self.weight,
+                self.in_dim,
+                buf,
+                self.num_tags,
+                false,
+            );
+            for row_logits in buf.chunks_exact(self.num_tags) {
+                let mut best_c = 0usize;
+                let mut best_v = f32::NEG_INFINITY;
+                for (c, (&v, &b)) in row_logits.iter().zip(self.bias.iter()).enumerate() {
+                    let acc = v + b;
+                    if acc > best_v {
+                        best_v = acc;
+                        best_c = c;
+                    }
+                }
+                tags.push(best_c as u32);
+            }
+        }
+        tags
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn make_synthetic_head(num_tags: usize, in_dim: usize) -> TokenHead {
+        let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_f32 = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((s >> 40) as f32) / ((1u64 << 24) as f32)) - 0.5
+        };
+        let weight = (0..num_tags * in_dim).map(|_| next_f32()).collect();
+        let bias = (0..num_tags).map(|_| next_f32() * 0.1).collect();
+        TokenHead { num_tags, in_dim, weight, bias }
+    }
+
+    fn make_synthetic_hidden(t_len: usize, in_dim: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(t_len * in_dim);
+        for t in 0..t_len {
+            for k in 0..in_dim {
+                let m = ((t * 31 + k * 17) % 997) as f32;
+                out.push((m - 498.0) * 0.001);
+            }
+        }
+        out
+    }
+
+    fn logits_scalar_ref(head: &TokenHead, token_hidden: &[f32]) -> Vec<f32> {
+        let t = token_hidden.len() / head.in_dim;
+        if head.num_tags == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0.0f32; t * head.num_tags];
+        for (row, dst) in token_hidden.chunks_exact(head.in_dim).zip(out.chunks_exact_mut(head.num_tags)) {
             for (c, o) in dst.iter_mut().enumerate() {
-                let w = &self.weight[c * self.in_dim..(c + 1) * self.in_dim];
-                let mut acc = self.bias[c];
+                let w = &head.weight[c * head.in_dim..(c + 1) * head.in_dim];
+                let mut acc = head.bias[c];
                 for (&x, &wc) in row.iter().zip(w.iter()) {
                     acc += x * wc;
                 }
@@ -282,27 +411,89 @@ impl TokenHead {
         out
     }
 
-    /// Compute `[t]` argmax tag indices directly from `[t, in_dim]` per-token hidden states.
-    pub fn argmax(&self, token_hidden: &[f32]) -> Vec<u32> {
-        assert!(token_hidden.len().is_multiple_of(self.in_dim), "token_hidden length must be a multiple of {}", self.in_dim);
-        let t = token_hidden.len() / self.in_dim;
-        let mut tags = Vec::with_capacity(t);
-        for row in token_hidden.chunks_exact(self.in_dim) {
-            let mut best_c = 0usize;
-            let mut best_v = f32::NEG_INFINITY;
-            for c in 0..self.num_tags {
-                let w = &self.weight[c * self.in_dim..(c + 1) * self.in_dim];
-                let mut acc = self.bias[c];
-                for (&x, &wc) in row.iter().zip(w.iter()) {
-                    acc += x * wc;
-                }
-                if acc > best_v {
-                    best_v = acc;
-                    best_c = c;
-                }
-            }
-            tags.push(best_c as u32);
+    fn argmax_scalar_ref(head: &TokenHead, token_hidden: &[f32]) -> Vec<u32> {
+        let t = token_hidden.len() / head.in_dim;
+        if head.num_tags == 0 {
+            return vec![0; t];
         }
-        tags
+        let logits = logits_scalar_ref(head, token_hidden);
+        logits
+            .chunks_exact(head.num_tags)
+            .map(|row| {
+                let mut best_c = 0usize;
+                let mut best_v = f32::NEG_INFINITY;
+                for (c, &v) in row.iter().enumerate() {
+                    if v > best_v {
+                        best_v = v;
+                        best_c = c;
+                    }
+                }
+                best_c as u32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn token_head_vectorized_matches_scalar_reference() {
+        for &(t_len, in_dim, num_tags) in &[
+            (0, 13, 5),
+            (3, 13, 0),
+            (1, 13, 5),
+            (7, 31, 9),
+            (15, 65, 11),
+            (37, 128, 27),
+            (512, 768, 27),
+        ] {
+            let head = make_synthetic_head(num_tags, in_dim);
+            let hidden = make_synthetic_hidden(t_len, in_dim);
+
+            let ref_logits = logits_scalar_ref(&head, &hidden);
+            let got_logits = head.logits(&hidden);
+            assert_eq!(ref_logits.len(), got_logits.len());
+            let max_diff = ref_logits
+                .iter()
+                .zip(got_logits.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "shape ({t_len}, {in_dim}, {num_tags}): max_abs_diff={max_diff} >= 1e-5"
+            );
+
+            let ref_tags = argmax_scalar_ref(&head, &hidden);
+            let got_tags = head.argmax(&hidden);
+            assert_eq!(ref_tags, got_tags, "argmax mismatch for shape ({t_len}, {in_dim}, {num_tags})");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_token_head_512x768x27() {
+        let head = make_synthetic_head(27, 768);
+        let hidden = make_synthetic_hidden(512, 768);
+
+        // Warmup
+        for _ in 0..50 {
+            black_box(head.logits(black_box(&hidden)));
+            black_box(head.argmax(black_box(&hidden)));
+        }
+
+        let iters = 1000u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(head.logits(black_box(&hidden)));
+        }
+        let logits_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            black_box(head.argmax(black_box(&hidden)));
+        }
+        let argmax_us = t1.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+
+        println!(
+            "TokenHead (T=512, in_dim=768, num_tags=27, isa={:?}): logits={logits_us:.2} us, argmax={argmax_us:.2} us",
+            crate::simd::isa()
+        );
     }
 }

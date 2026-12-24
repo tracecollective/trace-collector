@@ -34,6 +34,60 @@ pub struct GitleaksScanReport {
     pub rule_ids: Vec<String>,
 }
 
+/// Unforgeable, single-use proof that a staging directory passed a mandatory
+/// fail-closed Gitleaks scan with zero findings.
+///
+/// Compile-time properties:
+/// - Intentionally **not `Clone`** and **not `Copy`**: once consumed by an
+///   outbound archive emitter, the token cannot be reused for another directory
+///   or unscanned file.
+/// - All fields (including the private seal) are private to [`crate::gitleaks`],
+///   so external modules cannot forge a token with a struct literal; it can only
+///   be issued by [`certify_directory_fail_closed`].
+/// - Marked `#[must_use]` so a certification result cannot be silently dropped.
+///
+/// ```compile_fail
+/// use trace_collector::gitleaks::ClearedOutboundToken;
+/// fn cannot_clone(tok: ClearedOutboundToken) {
+///     let _ = tok.clone();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use std::path::PathBuf;
+/// use trace_collector::gitleaks::{ClearedOutboundToken, GitleaksScanReport};
+/// fn cannot_forge(report: GitleaksScanReport, scanned_dir: PathBuf) -> ClearedOutboundToken {
+///     ClearedOutboundToken { report, scanned_dir }
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "ClearedOutboundToken must be consumed by an outbound emitter"]
+pub struct ClearedOutboundToken {
+    report: GitleaksScanReport,
+    scanned_dir: PathBuf,
+    _seal: (),
+}
+
+impl ClearedOutboundToken {
+    /// Inspect the verified Gitleaks scan report without consuming the token.
+    #[must_use]
+    pub fn report(&self) -> &GitleaksScanReport {
+        &self.report
+    }
+
+    /// Return the exact staging directory path that this token certifies.
+    #[must_use]
+    pub fn scanned_dir(&self) -> &Path {
+        &self.scanned_dir
+    }
+
+    /// Consume the token and return its [`GitleaksScanReport`].
+    #[must_use]
+    pub fn into_report(self) -> GitleaksScanReport {
+        self.report
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RawGitleaksFinding {
     #[serde(rename = "RuleID", default)]
@@ -96,13 +150,16 @@ pub fn probe_gitleaks() -> GitleaksStatus {
     }
 }
 
-/// Run mandatory fail-closed Gitleaks scan on every file in `target_dir`.
+/// Run mandatory fail-closed Gitleaks scan on every file in `target_dir` and
+/// mint an unforgeable single-use [`ClearedOutboundToken`] bound to `target_dir`.
 ///
 /// # Errors
 /// - [`CollectorError::Environment`] if no working `gitleaks` binary is installed.
 /// - [`CollectorError::SafetyBlock`] if Gitleaks reports any finding (`finding_count > 0`)
 ///   or fails to complete cleanly.
-pub fn scan_directory_fail_closed(target_dir: &Path) -> Result<GitleaksScanReport, CollectorError> {
+pub fn certify_directory_fail_closed(
+    target_dir: &Path,
+) -> Result<ClearedOutboundToken, CollectorError> {
     let status = probe_gitleaks();
     let (Some(bin), Some(version)) = (status.binary_path, status.version) else {
         return Err(CollectorError::Environment {
@@ -143,13 +200,30 @@ pub fn scan_directory_fail_closed(target_dir: &Path) -> Result<GitleaksScanRepor
     let exit_code = output.status.code().unwrap_or(-1);
     let rule_ids = parse_gitleaks_report(&report_path, exit_code, &output.stderr)?;
 
-    Ok(GitleaksScanReport {
+    let scanned_dir = target_dir.to_path_buf();
+    let report = GitleaksScanReport {
         binary_path: bin,
         version,
-        scanned_dir: target_dir.to_path_buf(),
+        scanned_dir: scanned_dir.clone(),
         finding_count: 0,
         rule_ids,
+    };
+
+    Ok(ClearedOutboundToken {
+        report,
+        scanned_dir,
+        _seal: (),
     })
+}
+
+/// Run mandatory fail-closed Gitleaks scan on every file in `target_dir`.
+///
+/// # Errors
+/// - [`CollectorError::Environment`] if no working `gitleaks` binary is installed.
+/// - [`CollectorError::SafetyBlock`] if Gitleaks reports any finding (`finding_count > 0`)
+///   or fails to complete cleanly.
+pub fn scan_directory_fail_closed(target_dir: &Path) -> Result<GitleaksScanReport, CollectorError> {
+    certify_directory_fail_closed(target_dir).map(ClearedOutboundToken::into_report)
 }
 
 /// Parse and validate a mandatory Gitleaks JSON report file fail-closed.
@@ -362,5 +436,60 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn cleared_outbound_token_is_not_clone_or_copy_and_binds_scanned_dir() {
+        use std::marker::PhantomData;
+
+        // Autoref specialization check proving `ClearedOutboundToken` implements
+        // neither `Clone` nor `Copy` (verified against positive controls).
+        struct Probe<T>(PhantomData<T>);
+        trait HasClone: Sized {
+            fn probe_clone(self) -> bool {
+                true
+            }
+        }
+        impl<T: Clone> HasClone for &Probe<T> {}
+        trait NotClone {
+            fn probe_clone(&self) -> bool {
+                false
+            }
+        }
+        impl<T> NotClone for &Probe<T> {}
+
+        trait HasCopy: Sized {
+            fn probe_copy(self) -> bool {
+                true
+            }
+        }
+        impl<T: Copy> HasCopy for &Probe<T> {}
+        trait NotCopy {
+            fn probe_copy(&self) -> bool {
+                false
+            }
+        }
+        impl<T> NotCopy for &Probe<T> {}
+
+        assert!((&Probe::<GitleaksScanReport>(PhantomData)).probe_clone());
+        assert!(!(&Probe::<GitleaksScanReport>(PhantomData)).probe_copy());
+        assert!((&Probe::<u32>(PhantomData)).probe_copy());
+
+        assert!(!(&Probe::<ClearedOutboundToken>(PhantomData)).probe_clone());
+        assert!(!(&Probe::<ClearedOutboundToken>(PhantomData)).probe_copy());
+
+        if !probe_gitleaks().available {
+            return;
+        }
+
+        let dir = tempdir().expect("tempdir");
+        fs::write(dir.path().join("clean.txt"), "hello world\n").expect("write clean");
+        let token = certify_directory_fail_closed(dir.path()).expect("clean dir certified");
+        assert_eq!(token.scanned_dir(), dir.path());
+        assert_eq!(token.report().scanned_dir, dir.path());
+        assert_eq!(token.report().finding_count, 0);
+        let report = token.into_report();
+        assert_eq!(report.scanned_dir, dir.path());
+        assert_eq!(report.finding_count, 0);
     }
 }

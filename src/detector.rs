@@ -172,6 +172,12 @@ impl Span {
     }
 }
 
+/// Per-leaf detected span batches aligned with the input slice.
+pub type SpanBatch = Vec<Vec<Span>>;
+
+/// Combined detected spans and optional pre-computed locked deterministic credential spans.
+pub type BatchWithLocked = (SpanBatch, Option<SpanBatch>);
+
 /// Pluggable PII & secret span detector.
 pub trait PiiDetector: Send + Sync {
     /// Human-readable detector identifier.
@@ -187,12 +193,33 @@ pub trait PiiDetector: Send + Sync {
     ///
     /// # Errors
     /// Returns [`CollectorError::Detector`] if inference fails.
-    fn detect_batch(&self, texts: &[&str]) -> Result<Vec<Vec<Span>>, CollectorError>;
+    fn detect_batch(&self, texts: &[&str]) -> Result<SpanBatch, CollectorError>;
+
+    /// Detect spans across a batch of strings and optionally return pre-computed
+    /// locked deterministic credential spans from the same rule pass, eliminating
+    /// a redundant second `trace_rules` pass in the redactor.
+    ///
+    /// # Errors
+    /// Returns [`CollectorError::Detector`] if inference fails.
+    fn detect_batch_with_locked(&self, texts: &[&str]) -> Result<BatchWithLocked, CollectorError> {
+        Ok((self.detect_batch(texts)?, None))
+    }
 }
 
 /// Deterministic-only detector (no neural weights required; ideal for unit tests).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RulesOnlyDetector;
+
+impl RulesOnlyDetector {
+    fn worker_count(len: usize) -> usize {
+        if len < 128 {
+            return 1;
+        }
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, 16)
+    }
+}
 
 impl PiiDetector for RulesOnlyDetector {
     fn name(&self) -> &'static str {
@@ -200,10 +227,101 @@ impl PiiDetector for RulesOnlyDetector {
     }
 
     fn detect_batch(&self, texts: &[&str]) -> Result<Vec<Vec<Span>>, CollectorError> {
-        Ok(texts
-            .iter()
-            .map(|t| merge_spans(trace_rules::apply_veto(trace_rules::rule_spans(t), t)))
-            .collect())
+        let workers = Self::worker_count(texts.len());
+        if workers <= 1 {
+            return Ok(texts
+                .iter()
+                .map(|t| merge_spans(trace_rules::apply_veto(trace_rules::rule_spans(t), t)))
+                .collect());
+        }
+
+        let chunk_size = texts.len().div_ceil(workers);
+        let chunks: Vec<Vec<Vec<Span>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = texts
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|t| {
+                                merge_spans(trace_rules::apply_veto(trace_rules::rule_spans(t), t))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(v) => v,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                })
+                .collect()
+        });
+
+        let mut out = Vec::with_capacity(texts.len());
+        for chunk in chunks {
+            out.extend(chunk);
+        }
+        Ok(out)
+    }
+
+    fn detect_batch_with_locked(&self, texts: &[&str]) -> Result<BatchWithLocked, CollectorError> {
+        let process_one = |t: &str| -> (Vec<Span>, Vec<Span>) {
+            let raw = trace_rules::rule_spans(t);
+            if raw.is_empty() {
+                return (Vec::new(), Vec::new());
+            }
+            let locked = trace_rules::locked_secret_spans_from(t, &raw);
+            let detected = merge_spans(trace_rules::apply_veto(raw, t));
+            (detected, locked)
+        };
+
+        let workers = Self::worker_count(texts.len());
+        if workers <= 1 {
+            let mut detected = Vec::with_capacity(texts.len());
+            let mut locked = Vec::with_capacity(texts.len());
+            for &t in texts {
+                let (d, l) = process_one(t);
+                detected.push(d);
+                locked.push(l);
+            }
+            return Ok((detected, Some(locked)));
+        }
+
+        let chunk_size = texts.len().div_ceil(workers);
+        let chunks: Vec<(SpanBatch, SpanBatch)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = texts
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut det = Vec::with_capacity(chunk.len());
+                        let mut lck = Vec::with_capacity(chunk.len());
+                        for &t in chunk {
+                            let (d, l) = process_one(t);
+                            det.push(d);
+                            lck.push(l);
+                        }
+                        (det, lck)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(v) => v,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                })
+                .collect()
+        });
+
+        let mut detected = Vec::with_capacity(texts.len());
+        let mut locked = Vec::with_capacity(texts.len());
+        for (d_chunk, l_chunk) in chunks {
+            detected.extend(d_chunk);
+            locked.extend(l_chunk);
+        }
+        Ok((detected, Some(locked)))
     }
 }
 
@@ -504,6 +622,20 @@ impl PiiDetector for Eg2CpuDetector {
             *spans = merge_spans(filtered);
         }
         Ok(all_spans)
+    }
+
+    fn detect_batch_with_locked(&self, texts: &[&str]) -> Result<BatchWithLocked, CollectorError> {
+        let mut all_spans = self.model_spans_batch(texts)?;
+        let mut all_locked = Vec::with_capacity(texts.len());
+        let inner_cb = |decoded: &str| self.model_spans_single(decoded);
+        for (spans, &text) in all_spans.iter_mut().zip(texts.iter()) {
+            let rule_s = trace_rules::rule_spans_with_inner(text, Some(&inner_cb));
+            all_locked.push(trace_rules::locked_secret_spans_from(text, &rule_s));
+            spans.extend(rule_s);
+            let filtered = trace_rules::apply_veto(std::mem::take(spans), text);
+            *spans = merge_spans(filtered);
+        }
+        Ok((all_spans, Some(all_locked)))
     }
 }
 

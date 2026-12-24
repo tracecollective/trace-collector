@@ -3,16 +3,24 @@
 
 use crate::atif::render_atif_v2_jsonl;
 use crate::error::CollectorError;
-use crate::gitleaks::{GitleaksScanReport, scan_directory_fail_closed};
+use crate::gitleaks::{
+    ClearedOutboundToken, GitleaksScanReport, certify_directory_fail_closed,
+    scan_directory_fail_closed,
+};
 use crate::manifest::{build_client_pipeline_manifest, write_private_sidecar};
 use crate::redactor::RedactedTrace;
 use crate::trufflehog::{CredentialProfile, TrufflehogScanReport, scan_directory_with_profile};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+/// Streaming I/O buffer size (`128 KiB`) for single-pass staging and packaging.
+const STREAM_BUF_CAPACITY: usize = 128 * 1024;
 
 /// Zstandard compression level specified by `TC-SPEC-002 §1.3`.
 pub const ZSTD_LEVEL: i32 = 3;
@@ -157,16 +165,25 @@ pub fn package_envelope_v1(
 
     let envelope_id = Uuid::new_v4().to_string();
 
-    // 1. Serialize cleared native primary JSONL.
-    let mut primary_bytes = Vec::new();
-    for rec in &trace.records {
-        serde_json::to_writer(&mut primary_bytes, rec)?;
-        primary_bytes.push(b'\n');
-    }
+    // 1. Stream cleared native primary JSONL directly to staging while computing
+    //    its exact byte length and SHA-256 in one pass (zero full-trace RAM buffer).
     let primary_rel = "data/m001-primary.jsonl";
     let primary_stage = stage_root.join(primary_rel);
-    fs::write(&primary_stage, &primary_bytes).map_err(|e| CollectorError::io(&primary_stage, e))?;
-    let primary_sha = sha256_hex(&primary_bytes);
+    let (primary_len, primary_sha) = {
+        let file =
+            File::create(&primary_stage).map_err(|e| CollectorError::io(&primary_stage, e))?;
+        let mut writer = HashingWriter::new(BufWriter::with_capacity(STREAM_BUF_CAPACITY, file));
+        for rec in &trace.records {
+            serde_json::to_writer(&mut writer, rec)?;
+            writer
+                .write_all(b"\n")
+                .map_err(|e| CollectorError::io(&primary_stage, e))?;
+        }
+        let (_buf_writer, len, sha) = writer
+            .finish_digest()
+            .map_err(|e| CollectorError::io(&primary_stage, e))?;
+        (len, sha)
+    };
 
     let mut members = vec![EnvelopeMember {
         disclosed_losses: Vec::new(),
@@ -180,25 +197,28 @@ pub fn package_envelope_v1(
         role: "primary_session".to_owned(),
         sha256: primary_sha.clone(),
         source_format: trace.harness.source_format().to_owned(),
-        uncompressed_bytes: primary_bytes.len() as u64,
+        uncompressed_bytes: primary_len,
     }];
 
-    // Map of POSIX path -> raw bytes for deterministic BagIt manifest & tar emission.
-    let mut data_entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    data_entries.insert(primary_rel.to_owned(), primary_bytes);
+    // Map of POSIX rel_path -> (staged file path, uncompressed_bytes, sha256)
+    // for deterministic BagIt manifest & single-pass streaming tar emission.
+    let mut data_entries: BTreeMap<String, (PathBuf, u64, String)> = BTreeMap::new();
+    data_entries.insert(
+        primary_rel.to_owned(),
+        (primary_stage, primary_len, primary_sha),
+    );
 
-    // 2. Optional ATIF v2.0 derivative.
-    let mut atif_bytes_opt: Option<Vec<u8>> = None;
+    // 2. Optional ATIF v2.0 derivative (staged once and dropped from RAM before scanning/packing).
+    let mut atif_stage_opt: Option<(PathBuf, String)> = None;
     if opts.emit_atif {
         let deriv_dir = data_dir.join("derivatives");
         fs::create_dir_all(&deriv_dir).map_err(|e| CollectorError::io(&deriv_dir, e))?;
         let atif_text = render_atif_v2_jsonl(trace, &envelope_id)?;
         let atif_record_count = atif_text.lines().count();
-        let atif_bytes = atif_text.into_bytes();
         let atif_rel = "data/derivatives/m001-atif.jsonl";
         let atif_stage = stage_root.join(atif_rel);
-        fs::write(&atif_stage, &atif_bytes).map_err(|e| CollectorError::io(&atif_stage, e))?;
-        let atif_sha = sha256_hex(&atif_bytes);
+        let (atif_len, atif_sha) = write_staged_bytes_hashed(&atif_stage, atif_text.as_bytes())?;
+        drop(atif_text);
 
         members.push(EnvelopeMember {
             disclosed_losses: vec!["native_fields_unmapped".to_owned()],
@@ -210,20 +230,20 @@ pub fn package_envelope_v1(
             path: atif_rel.to_owned(),
             record_count: atif_record_count,
             role: "derivative_atif".to_owned(),
-            sha256: atif_sha,
+            sha256: atif_sha.clone(),
             source_format: "atif-v2.0-jsonl".to_owned(),
-            uncompressed_bytes: atif_bytes.len() as u64,
+            uncompressed_bytes: atif_len,
         });
-        atif_bytes_opt = Some(atif_bytes.clone());
-        data_entries.insert(atif_rel.to_owned(), atif_bytes);
+        atif_stage_opt = Some((atif_stage.clone(), atif_sha.clone()));
+        data_entries.insert(atif_rel.to_owned(), (atif_stage, atif_len, atif_sha));
     }
 
     // 3. Build BagIt-compatible manifest-sha256.txt (sorted by POSIX path).
     let mut manifest_txt = String::new();
     let mut uncompressed_total = 0u64;
-    for (rel, bytes) in &data_entries {
-        uncompressed_total += bytes.len() as u64;
-        manifest_txt.push_str(&format!("{}  {rel}\n", sha256_hex(bytes)));
+    for (rel, (_staged_path, len, sha)) in &data_entries {
+        uncompressed_total += *len;
+        manifest_txt.push_str(&format!("{sha}  {rel}\n"));
     }
     let manifest_txt_bytes = manifest_txt.into_bytes();
     let manifest_txt_stage = stage_root.join("manifest-sha256.txt");
@@ -264,36 +284,47 @@ pub fn package_envelope_v1(
     fs::write(&envelope_stage, &envelope_json_bytes)
         .map_err(|e| CollectorError::io(&envelope_stage, e))?;
 
-    // 5. Mandatory fail-closed Gitleaks scan on ALL final outbound uncompressed bytes,
-    //    followed by profile-selected TruffleHog (standard runs pinned TruffleHog; core
-    //    explicitly skips TruffleHog without ever bypassing Gitleaks).
-    let gitleaks_report = scan_directory_fail_closed(stage_root)?;
+    // 5. Mandatory fail-closed Gitleaks certification on ALL final outbound uncompressed bytes,
+    //    minting a single-use unforgeable `ClearedOutboundToken` bound to `stage_root`, followed
+    //    by profile-selected TruffleHog (standard runs pinned TruffleHog; core explicitly skips
+    //    TruffleHog without ever bypassing Gitleaks).
+    let cleared_token = certify_directory_fail_closed(stage_root)?;
     let trufflehog_report = scan_directory_with_profile(stage_root, opts.credential_profile)?;
 
-    // 6. Write deterministic tar stream compressed with zstd -3 --long=27.
+    // 6. Stream deterministic tar -> zstd -3 --long=27 -> sha256 -> File in one pass,
+    //    consuming `cleared_token` by value after verifying its `stage_root` binding.
     let tmp_archive_path = out_dir.join(format!(".{envelope_id}.tc.tar.zst.tmp"));
-    write_deterministic_tar_zst(
+    let mut tmp_archive_guard = TempFileGuard::new(tmp_archive_path.clone());
+    let (archive_bytes, archive_sha256, gitleaks_report) = write_deterministic_tar_zst(
+        stage_root,
         &tmp_archive_path,
         &envelope_json_bytes,
         &manifest_txt_bytes,
         &data_entries,
+        cleared_token,
     )?;
 
-    let archive_bytes_raw =
-        fs::read(&tmp_archive_path).map_err(|e| CollectorError::io(&tmp_archive_path, e))?;
-    let archive_sha256 = sha256_hex(&archive_bytes_raw);
-    let archive_bytes = archive_bytes_raw.len() as u64;
+    // Stage optional standalone `.atif.jsonl.tmp` from the Gitleaks-certified staged file
+    // before promoting either file so I/O failures leave zero partial final artifacts.
+    let tmp_atif_pair = if let Some((atif_stage, atif_sha)) = atif_stage_opt {
+        let tmp_atif = out_dir.join(format!(".{envelope_id}.atif.jsonl.tmp"));
+        let final_atif = out_dir.join(format!("{envelope_id}.atif.jsonl"));
+        let tmp_atif_guard = TempFileGuard::new(tmp_atif.clone());
+        copy_file_streaming_verified(&atif_stage, &tmp_atif, &atif_sha)?;
+        Some((tmp_atif, final_atif, tmp_atif_guard))
+    } else {
+        None
+    };
 
     // 7. Atomically promote .tc.tar.zst (and optional standalone .atif.jsonl).
     let final_archive_path = out_dir.join(format!("{envelope_id}.tc.tar.zst"));
     fs::rename(&tmp_archive_path, &final_archive_path)
         .map_err(|e| CollectorError::io(&final_archive_path, e))?;
+    tmp_archive_guard.disarm();
 
-    let atif_path = if let Some(atif_bytes) = atif_bytes_opt {
-        let tmp_atif = out_dir.join(format!(".{envelope_id}.atif.jsonl.tmp"));
-        let final_atif = out_dir.join(format!("{envelope_id}.atif.jsonl"));
-        fs::write(&tmp_atif, &atif_bytes).map_err(|e| CollectorError::io(&tmp_atif, e))?;
+    let atif_path = if let Some((tmp_atif, final_atif, mut tmp_atif_guard)) = tmp_atif_pair {
         fs::rename(&tmp_atif, &final_atif).map_err(|e| CollectorError::io(&final_atif, e))?;
+        tmp_atif_guard.disarm();
         Some(final_atif)
     } else {
         None
@@ -627,14 +658,212 @@ fn is_allowed_envelope_path(rel_path: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    bytes_written: u64,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes_written: 0,
+        }
+    }
+
+    fn finish_digest(mut self) -> io::Result<(W, u64, String)> {
+        self.inner.flush()?;
+        let digest = self.hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Ok((self.inner, self.bytes_written, hex))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.bytes_written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn write_staged_bytes_hashed(dest: &Path, bytes: &[u8]) -> Result<(u64, String), CollectorError> {
+    let file = File::create(dest).map_err(|e| CollectorError::io(dest, e))?;
+    let mut writer = HashingWriter::new(BufWriter::with_capacity(STREAM_BUF_CAPACITY, file));
+    writer
+        .write_all(bytes)
+        .map_err(|e| CollectorError::io(dest, e))?;
+    let (_buf_writer, len, sha) = writer
+        .finish_digest()
+        .map_err(|e| CollectorError::io(dest, e))?;
+    Ok((len, sha))
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish_digest(self) -> String {
+        let digest = self.hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+fn open_verified_staged_file(
+    stage_root: &Path,
+    rel_path: &str,
+    staged_path: &Path,
+) -> Result<File, CollectorError> {
+    if !is_allowed_envelope_path(rel_path) || staged_path != stage_root.join(rel_path) {
+        return Err(CollectorError::SafetyBlock {
+            code: "gitleaks_unstaged_member_rejected",
+            message: format!(
+                "refusing to emit archive member `{rel_path}` outside certified staging directory"
+            ),
+            hint: "all outbound members must reside at their exact path inside the Gitleaks-certified staging directory"
+                .to_owned(),
+        });
+    }
+    let meta = fs::symlink_metadata(staged_path).map_err(|e| CollectorError::io(staged_path, e))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CollectorError::SafetyBlock {
+            code: "gitleaks_symlink_rejected",
+            message: format!(
+                "refusing non-regular staged outbound file `{}`",
+                staged_path.display()
+            ),
+            hint: "staged outbound artifacts must remain regular files".to_owned(),
+        });
+    }
+    File::open(staged_path).map_err(|e| CollectorError::io(staged_path, e))
+}
+
+fn copy_file_streaming_verified(
+    src: &Path,
+    dest: &Path,
+    expected_sha: &str,
+) -> Result<(), CollectorError> {
+    let meta = fs::symlink_metadata(src).map_err(|e| CollectorError::io(src, e))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CollectorError::SafetyBlock {
+            code: "gitleaks_symlink_rejected",
+            message: format!("refusing non-regular staged file `{}`", src.display()),
+            hint: "staged outbound artifacts must remain regular files".to_owned(),
+        });
+    }
+    let in_file = File::open(src).map_err(|e| CollectorError::io(src, e))?;
+    let out_file = File::create(dest).map_err(|e| CollectorError::io(dest, e))?;
+    let mut reader = HashingReader::new(BufReader::with_capacity(STREAM_BUF_CAPACITY, in_file));
+    let mut writer = BufWriter::with_capacity(STREAM_BUF_CAPACITY, out_file);
+    io::copy(&mut reader, &mut writer).map_err(|e| CollectorError::io(dest, e))?;
+    writer.flush().map_err(|e| CollectorError::io(dest, e))?;
+    let actual_sha = reader.finish_digest();
+    if actual_sha != expected_sha {
+        return Err(CollectorError::SafetyBlock {
+            code: "staged_member_digest_mismatch",
+            message: format!(
+                "staged file `{}` changed after Gitleaks certification",
+                src.display()
+            ),
+            hint: "refusing to promote modified staging artifact; re-run `prepare`".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn write_deterministic_tar_zst(
+    stage_root: &Path,
     out_path: &Path,
     envelope_json: &[u8],
     manifest_txt: &[u8],
-    data_entries: &BTreeMap<String, Vec<u8>>,
-) -> Result<(), CollectorError> {
+    data_entries: &BTreeMap<String, (PathBuf, u64, String)>,
+    cleared_token: ClearedOutboundToken,
+) -> Result<(u64, String, GitleaksScanReport), CollectorError> {
+    if cleared_token.scanned_dir() != stage_root {
+        return Err(CollectorError::SafetyBlock {
+            code: "gitleaks_token_dir_mismatch",
+            message: format!(
+                "ClearedOutboundToken certifies `{}` but outbound emitter received `{}`",
+                cleared_token.scanned_dir().display(),
+                stage_root.display()
+            ),
+            hint: "every outbound archive must consume a ClearedOutboundToken minted for its exact staging directory"
+                .to_owned(),
+        });
+    }
+    for (rel_path, (staged_path, _, _)) in data_entries {
+        if !is_allowed_envelope_path(rel_path) || *staged_path != stage_root.join(rel_path) {
+            return Err(CollectorError::SafetyBlock {
+                code: "gitleaks_unstaged_member_rejected",
+                message: format!(
+                    "refusing to emit archive member `{rel_path}` outside certified staging directory"
+                ),
+                hint: "all outbound members must reside inside the Gitleaks-certified staging directory"
+                    .to_owned(),
+            });
+        }
+    }
+
+    let expected_envelope_sha = sha256_hex(envelope_json);
+    let expected_manifest_sha = sha256_hex(manifest_txt);
+
+    let mut out_guard = TempFileGuard::new(out_path.to_path_buf());
     let file = File::create(out_path).map_err(|e| CollectorError::io(out_path, e))?;
-    let mut encoder = zstd::stream::write::Encoder::new(file, ZSTD_LEVEL)
+    let hashing_writer = HashingWriter::new(BufWriter::with_capacity(STREAM_BUF_CAPACITY, file));
+    let mut encoder = zstd::stream::write::Encoder::new(hashing_writer, ZSTD_LEVEL)
         .map_err(|e| CollectorError::io(out_path, e))?;
     encoder
         .window_log(ZSTD_WINDOW_LOG)
@@ -647,36 +876,90 @@ fn write_deterministic_tar_zst(
         let mut tar_builder = tar::Builder::new(&mut encoder);
         tar_builder.mode(tar::HeaderMode::Deterministic);
 
-        append_tar_file(&mut tar_builder, "envelope.json", envelope_json, out_path)?;
-        append_tar_file(
-            &mut tar_builder,
-            "manifest-sha256.txt",
-            manifest_txt,
-            out_path,
-        )?;
-        for (rel_path, bytes) in data_entries {
-            append_tar_file(&mut tar_builder, rel_path, bytes, out_path)?;
+        for (rel_path, expected_len, expected_sha) in [
+            (
+                "envelope.json",
+                envelope_json.len() as u64,
+                expected_envelope_sha.as_str(),
+            ),
+            (
+                "manifest-sha256.txt",
+                manifest_txt.len() as u64,
+                expected_manifest_sha.as_str(),
+            ),
+        ] {
+            let staged_path = stage_root.join(rel_path);
+            let staged_file = open_verified_staged_file(stage_root, rel_path, &staged_path)?;
+            let mut reader =
+                HashingReader::new(BufReader::with_capacity(STREAM_BUF_CAPACITY, staged_file));
+            append_tar_reader(
+                &mut tar_builder,
+                rel_path,
+                expected_len,
+                &mut reader,
+                out_path,
+            )?;
+            let actual_sha = reader.finish_digest();
+            if actual_sha != expected_sha {
+                return Err(CollectorError::SafetyBlock {
+                    code: "staged_member_digest_mismatch",
+                    message: format!(
+                        "staged metadata `{rel_path}` changed after Gitleaks certification"
+                    ),
+                    hint: "refusing to emit modified staging artifact; re-run `prepare`".to_owned(),
+                });
+            }
+        }
+        for (rel_path, (staged_path, expected_len, expected_sha)) in data_entries {
+            let staged_file = open_verified_staged_file(stage_root, rel_path, staged_path)?;
+            let mut reader =
+                HashingReader::new(BufReader::with_capacity(STREAM_BUF_CAPACITY, staged_file));
+            append_tar_reader(
+                &mut tar_builder,
+                rel_path,
+                *expected_len,
+                &mut reader,
+                out_path,
+            )?;
+            let actual_sha = reader.finish_digest();
+            if actual_sha != *expected_sha {
+                return Err(CollectorError::SafetyBlock {
+                    code: "staged_member_digest_mismatch",
+                    message: format!(
+                        "staged member `{rel_path}` changed after Gitleaks certification"
+                    ),
+                    hint: "refusing to emit modified staging artifact; re-run `prepare`".to_owned(),
+                });
+            }
         }
         tar_builder
             .finish()
             .map_err(|e| CollectorError::io(out_path, e))?;
     }
 
-    let mut file = encoder
+    let hashing_writer = encoder
         .finish()
         .map_err(|e| CollectorError::io(out_path, e))?;
-    file.flush().map_err(|e| CollectorError::io(out_path, e))?;
-    Ok(())
+    let (mut buf_writer, archive_bytes, archive_sha256) = hashing_writer
+        .finish_digest()
+        .map_err(|e| CollectorError::io(out_path, e))?;
+    buf_writer
+        .flush()
+        .map_err(|e| CollectorError::io(out_path, e))?;
+    out_guard.disarm();
+
+    Ok((archive_bytes, archive_sha256, cleared_token.into_report()))
 }
 
-fn append_tar_file<W: Write>(
+fn append_tar_reader<W: Write, R: Read>(
     builder: &mut tar::Builder<W>,
     rel_path: &str,
-    bytes: &[u8],
+    size: u64,
+    reader: R,
     err_path: &Path,
 ) -> Result<(), CollectorError> {
     let mut header = tar::Header::new_gnu();
-    header.set_size(bytes.len() as u64);
+    header.set_size(size);
     header.set_mode(0o644);
     header.set_uid(0);
     header.set_gid(0);
@@ -690,7 +973,7 @@ fn append_tar_file<W: Write>(
     header.set_cksum();
 
     builder
-        .append_data(&mut header, rel_path, bytes)
+        .append_data(&mut header, rel_path, reader)
         .map_err(|e| CollectorError::io(err_path, e))?;
     Ok(())
 }
@@ -699,4 +982,124 @@ fn append_tar_file<W: Write>(
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     crate::fs_util::sha256_hex(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discover::Harness;
+    use crate::gitleaks::probe_gitleaks;
+    use crate::redactor::OpaqueCiphertextPolicy;
+    use tempfile::tempdir;
+
+    #[test]
+    fn write_deterministic_tar_zst_rejects_mismatched_cleared_token_dir() {
+        if !probe_gitleaks().available {
+            return;
+        }
+        let dir_a = tempdir().expect("tempdir a");
+        let dir_b = tempdir().expect("tempdir b");
+        let out_dir = tempdir().expect("out dir");
+        fs::write(dir_a.path().join("clean.txt"), "safe payload\n").expect("write clean");
+
+        let token = certify_directory_fail_closed(dir_a.path()).expect("certify dir_a");
+        let out_archive = out_dir.path().join("must-not-exist.tc.tar.zst");
+        let err = write_deterministic_tar_zst(
+            dir_b.path(),
+            &out_archive,
+            b"{}",
+            b"",
+            &BTreeMap::new(),
+            token,
+        )
+        .expect_err("mismatched stage_root must fail closed");
+
+        assert!(matches!(
+            err,
+            CollectorError::SafetyBlock {
+                code: "gitleaks_token_dir_mismatch",
+                ..
+            }
+        ));
+        assert!(
+            !out_archive.exists(),
+            "no archive bytes may be written when token dir mismatches"
+        );
+    }
+
+    #[test]
+    fn streaming_packager_sha256_matches_disk_and_inspect_round_trips() {
+        if !probe_gitleaks().available {
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let out_dir = dir.path().join("out");
+
+        let trace = RedactedTrace {
+            harness: Harness::ClaudeCode,
+            records: vec![
+                serde_json::json!({
+                    "type": "user",
+                    "message": { "role": "user", "content": "Explain streaming compression." }
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "message": { "role": "assistant", "content": "Stream tar directly into zstd and sha256." }
+                }),
+            ],
+            per_record_modifications: vec![BTreeMap::new(), BTreeMap::new()],
+            omissions: BTreeMap::new(),
+            held_for_review: false,
+            opaque_ciphertext_policy: OpaqueCiphertextPolicy::Omit,
+            detector_name: "rules-only-test",
+            verified_model_revision: None,
+            scanned_string_leaves: 2,
+        };
+
+        let result = package_envelope_v1(
+            &trace,
+            &out_dir,
+            PackageOptions {
+                emit_atif: true,
+                credential_profile: CredentialProfile::Core,
+            },
+        )
+        .expect("package envelope-v1");
+
+        // Verify streamed archive SHA-256 and byte length match on-disk bytes exactly.
+        let disk_bytes = fs::read(&result.archive_path).expect("read finalized archive");
+        assert_eq!(disk_bytes.len() as u64, result.archive_bytes);
+        assert_eq!(sha256_hex(&disk_bytes), result.archive_sha256);
+
+        // Verify zero leftover `.tmp` files in out_dir.
+        let leftover_tmps: Vec<_> = fs::read_dir(&out_dir)
+            .expect("read out_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "no temporary files should remain: {leftover_tmps:?}"
+        );
+
+        // Verify inspect_envelope_archive round-trips cleanly.
+        let verified = inspect_envelope_archive(&result.archive_path, CredentialProfile::Core, &[])
+            .expect("inspect_envelope_archive round-trip");
+        assert_eq!(verified.envelope_id, result.envelope_id);
+        assert_eq!(verified.compressed_sha256, result.archive_sha256);
+        assert_eq!(verified.compressed_bytes, result.archive_bytes);
+        assert_eq!(verified.uncompressed_bytes, result.uncompressed_bytes);
+        assert_eq!(verified.members.len(), 2);
+        assert_eq!(verified.gitleaks.finding_count, 0);
+
+        // Standalone ATIF file matches the ATIF member inside the archive byte-for-byte.
+        let atif_path = result.atif_path.expect("standalone atif path");
+        let standalone_atif = fs::read(&atif_path).expect("read standalone atif");
+        let archive_atif = verified
+            .members
+            .iter()
+            .find(|m| m.path == "data/derivatives/m001-atif.jsonl")
+            .expect("atif member");
+        assert_eq!(standalone_atif, archive_atif.bytes);
+    }
 }

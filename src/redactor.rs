@@ -17,12 +17,25 @@ use clap::ValueEnum;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Maximum recursion depth for decoding nested JSON-in-string fields.
 const MAX_NESTED_JSON_DEPTH: usize = 4;
+
+/// Minimum raw JSONL byte size before parallelizing line parsing across worker threads.
+const PARALLEL_PARSE_MIN_BYTES: usize = 256 * 1024;
+
+/// Maximum per-worker cached raw workspace path strings confirmed inside `allow_roots`.
+const MAX_ALLOWED_PATH_CACHE_ENTRIES: usize = 4_096;
+
+/// Maximum per-session cached safe structural metadata identifiers.
+const MAX_SAFE_META_CACHE_ENTRIES: usize = 4_096;
+
+/// Maximum per-session cached pseudonymized source IDs.
+const MAX_PSEUDONYM_CACHE_ENTRIES: usize = 65_536;
 
 /// Maximum number of unique string leaves cached in the per-session dedup table.
 const MAX_DEDUP_CACHE_ENTRIES: usize = 65_536;
@@ -100,9 +113,17 @@ struct LeafEntry {
     rec_idx: usize,
     target: LeafTarget,
     pointer: String,
-    atif_pointer: String,
+    /// `None` when identical to `pointer` (all top-level leaves).
+    atif_pointer: Option<String>,
     text: String,
     sensitive_key_label: Option<SpanLabel>,
+}
+
+impl LeafEntry {
+    #[inline]
+    fn atif_pointer(&self) -> &str {
+        self.atif_pointer.as_deref().unwrap_or(&self.pointer)
+    }
 }
 
 struct ValidatedSource {
@@ -111,39 +132,77 @@ struct ValidatedSource {
     session_cwd: Option<PathBuf>,
 }
 
-/// Parse a JSONL trace and enforce `--allow-root` across every explicit
-/// workspace/directory path on every record (and Antigravity
-/// `conversation_summaries.db` `workspace_uris` when present) without loading
-/// neural weights.
-///
-/// # Errors
-/// Returns [`CollectorError::InvalidInput`] on malformed/empty JSONL or
-/// [`CollectorError::SafetyBlock`] (`outside_allow_roots`) if any recorded
-/// workspace path (or the fallback source path) falls outside `allow_roots`.
-pub fn validate_jsonl_allow_roots(
-    raw_jsonl: &str,
-    source_path: &Path,
-    allow_roots: &AllowRoots,
-) -> Result<(), CollectorError> {
-    let _ = parse_and_validate_allow_roots(raw_jsonl, source_path, allow_roots)?;
-    Ok(())
+struct ChunkValidation {
+    records: Vec<Value>,
+    record_count: usize,
+    harness: Harness,
+    session_cwd: Option<PathBuf>,
+    antigravity_session_id: Option<String>,
 }
 
-fn parse_and_validate_allow_roots(
-    raw_jsonl: &str,
+/// Split `raw_jsonl` on exact `\n` boundaries into balanced chunks, returning
+/// `(chunk_str, first_line_idx)` where `first_line_idx` is the exact 0-based line
+/// index matching `raw_jsonl.lines().enumerate()`.
+fn split_jsonl_chunks(raw_jsonl: &str, max_workers: usize) -> Vec<(&str, usize)> {
+    let n = raw_jsonl.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if max_workers <= 1 || n < PARALLEL_PARSE_MIN_BYTES {
+        return vec![(raw_jsonl, 0)];
+    }
+
+    let bytes = raw_jsonl.as_bytes();
+    let target_chunks = if n >= 2 * 1024 * 1024 {
+        max_workers * 2
+    } else {
+        max_workers
+    };
+    let chunk_size = (n / target_chunks).max(128 * 1024);
+
+    let mut chunks = Vec::with_capacity(target_chunks + 1);
+    let mut pos = 0usize;
+    let mut line_offset = 0usize;
+    while pos < n {
+        let ideal_end = pos.saturating_add(chunk_size);
+        let end = if ideal_end >= n {
+            n
+        } else {
+            match bytes[ideal_end..].iter().position(|&b| b == b'\n') {
+                Some(rel) => ideal_end + rel + 1,
+                None => n,
+            }
+        };
+        let slice = &raw_jsonl[pos..end];
+        let nl_count = bytes[pos..end].iter().filter(|&&b| b == b'\n').count();
+        chunks.push((slice, line_offset));
+        line_offset += nl_count;
+        pos = end;
+    }
+    chunks
+}
+
+fn parse_validate_chunk(
+    chunk: &str,
+    first_line_idx: usize,
     source_path: &Path,
     allow_roots: &AllowRoots,
-) -> Result<ValidatedSource, CollectorError> {
+    retain_records: bool,
+) -> Result<ChunkValidation, CollectorError> {
     let mut records: Vec<Value> = Vec::new();
+    let mut record_count = 0usize;
     let mut harness = Harness::Unknown;
     let mut session_cwd: Option<PathBuf> = None;
     let mut antigravity_session_id: Option<String> = None;
+    let mut allowed_raw_cache: HashSet<String> = HashSet::new();
+    let mut ptr_buf = String::with_capacity(128);
 
-    for (idx, line) in raw_jsonl.lines().enumerate() {
+    for (local_idx, line) in chunk.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
+        let idx = first_line_idx + local_idx;
         let val: Value =
             serde_json::from_str(trimmed).map_err(|e| CollectorError::InvalidInput {
                 message: format!(
@@ -161,7 +220,15 @@ fn parse_and_validate_allow_roots(
         {
             antigravity_session_id = Some(id.to_owned());
         }
-        for cwd in extract_all_workspace_paths(&val) {
+
+        ptr_buf.clear();
+        visit_workspace_path_strs(&val, None, &mut ptr_buf, &mut |raw_ws| {
+            // Fast path: raw workspace path string already confirmed inside `allow_roots`
+            // on this worker and `session_cwd` is already populated.
+            if session_cwd.is_some() && allowed_raw_cache.contains(raw_ws) {
+                return Ok(());
+            }
+            let cwd = crate::provenance::normalize_workspace_path_for_check(raw_ws);
             // Enforce allow_roots on EVERY explicit workspace/directory path on EVERY record.
             if !allow_roots.contains(&cwd) {
                 let hint = if crate::provenance::is_non_local_or_invalid_uri(&cwd) {
@@ -183,12 +250,137 @@ fn parse_and_validate_allow_roots(
                     hint,
                 });
             }
+            if allowed_raw_cache.len() < MAX_ALLOWED_PATH_CACHE_ENTRIES
+                && !allowed_raw_cache.contains(raw_ws)
+            {
+                allowed_raw_cache.insert(raw_ws.to_owned());
+            }
             if session_cwd.is_none() {
                 session_cwd = Some(cwd);
             }
+            Ok(())
+        })?;
+
+        record_count += 1;
+        if retain_records {
+            records.push(val);
         }
-        records.push(val);
     }
+
+    Ok(ChunkValidation {
+        records,
+        record_count,
+        harness,
+        session_cwd,
+        antigravity_session_id,
+    })
+}
+
+/// Parse a JSONL trace and enforce `--allow-root` across every explicit
+/// workspace/directory path on every record (and Antigravity
+/// `conversation_summaries.db` `workspace_uris` when present) without loading
+/// neural weights.
+///
+/// # Errors
+/// Returns [`CollectorError::InvalidInput`] on malformed/empty JSONL or
+/// [`CollectorError::SafetyBlock`] (`outside_allow_roots`) if any recorded
+/// workspace path (or the fallback source path) falls outside `allow_roots`.
+pub fn validate_jsonl_allow_roots(
+    raw_jsonl: &str,
+    source_path: &Path,
+    allow_roots: &AllowRoots,
+) -> Result<(), CollectorError> {
+    let _ = parse_and_validate_allow_roots_impl(raw_jsonl, source_path, allow_roots, false)?;
+    Ok(())
+}
+
+fn parse_and_validate_allow_roots(
+    raw_jsonl: &str,
+    source_path: &Path,
+    allow_roots: &AllowRoots,
+) -> Result<ValidatedSource, CollectorError> {
+    parse_and_validate_allow_roots_impl(raw_jsonl, source_path, allow_roots, true)
+}
+
+fn parse_and_validate_allow_roots_impl(
+    raw_jsonl: &str,
+    source_path: &Path,
+    allow_roots: &AllowRoots,
+    retain_records: bool,
+) -> Result<ValidatedSource, CollectorError> {
+    let max_workers = if retain_records { 8 } else { 16 };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, max_workers);
+    let chunks = split_jsonl_chunks(raw_jsonl, workers);
+
+    let chunk_results: Vec<Result<ChunkValidation, CollectorError>> = if chunks.len() <= 1 {
+        chunks
+            .into_iter()
+            .map(|(chunk, first_line)| {
+                parse_validate_chunk(chunk, first_line, source_path, allow_roots, retain_records)
+            })
+            .collect()
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|(chunk, first_line)| {
+                    scope.spawn(move || {
+                        parse_validate_chunk(
+                            chunk,
+                            first_line,
+                            source_path,
+                            allow_roots,
+                            retain_records,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(res) => res,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                })
+                .collect()
+        })
+    };
+
+    // Merge chunk outcomes in exact input order so the lowest line-number error,
+    // first harness, first Antigravity session ID, and first `session_cwd` are 100% deterministic.
+    let mut validated_chunks = Vec::with_capacity(chunk_results.len());
+    let mut total_records = 0usize;
+    let mut harness = Harness::Unknown;
+    let mut session_cwd: Option<PathBuf> = None;
+    let mut antigravity_session_id: Option<String> = None;
+
+    for res in chunk_results {
+        let c = res?;
+        if harness == Harness::Unknown && c.harness != Harness::Unknown {
+            harness = c.harness;
+        }
+        if antigravity_session_id.is_none() && c.antigravity_session_id.is_some() {
+            antigravity_session_id = c.antigravity_session_id;
+        }
+        if session_cwd.is_none() && c.session_cwd.is_some() {
+            session_cwd = c.session_cwd;
+        }
+        total_records += c.record_count;
+        if retain_records {
+            validated_chunks.push(c.records);
+        }
+    }
+
+    let mut records = if retain_records {
+        let mut all = Vec::with_capacity(total_records);
+        for chunk_recs in validated_chunks {
+            all.extend(chunk_recs);
+        }
+        all
+    } else {
+        Vec::new()
+    };
 
     if harness == Harness::Unknown
         && crate::harnesses::antigravity::is_antigravity_filename(source_path)
@@ -231,7 +423,7 @@ fn parse_and_validate_allow_roots(
         }
     }
 
-    if records.is_empty() {
+    if total_records == 0 {
         return Err(CollectorError::InvalidInput {
             message: format!("source trace is empty: {}", source_path.display()),
             hint: "provide a non-empty Claude Code or Codex JSONL file to --source".to_owned(),
@@ -259,6 +451,9 @@ fn parse_and_validate_allow_roots(
             hint: "pass --allow-root <dir> covering the trace's project directory".to_owned(),
         });
     }
+
+    // Silence unused mutability when `retain_records` is false.
+    let _ = &mut records;
 
     Ok(ValidatedSource {
         records,
@@ -319,44 +514,174 @@ pub fn assess_jsonl(
     let mut per_record_modifications: Vec<BTreeMap<String, FieldModification>> =
         vec![BTreeMap::new(); records.len()];
     let mut held_for_review = false;
-    let mut leaves: Vec<LeafEntry> = Vec::new();
-    let mut nested_docs: Vec<NestedDoc> = Vec::new();
+    let mut leaves: Vec<LeafEntry>;
+    let mut nested_docs: Vec<NestedDoc>;
+    let mut pending_numerics: Vec<PendingNumeric> = Vec::new();
     let session_id_salt = uuid::Uuid::new_v4().as_bytes().to_vec();
 
     // Pass 1: Structural traversal (handling opaque ciphertext, ignored files,
     // numeric PII scalars, per-session ID pseudonymization, and recursive nested JSON-in-string decoding).
-    for (rec_idx, record) in records.iter_mut().enumerate() {
-        let mut ctx = WalkContext {
-            policy,
-            assessment: &mut assessment,
-            rec_idx,
-            allow_roots,
-            session_cwd: session_cwd.as_deref(),
-            opaque_policy: opts.opaque_ciphertext,
-            session_id_salt: &session_id_salt,
-            omissions: &mut omissions,
-            modifications: &mut per_record_modifications[rec_idx],
-            held_for_review: &mut held_for_review,
-            leaves: &mut leaves,
-            nested_docs: &mut nested_docs,
-        };
-        walk_collect(
-            record,
-            LeafTarget::Record(rec_idx),
-            "",
-            "",
-            None,
+    let walk_workers = if records.len() < 256 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, 8)
+    };
+    let per_worker_pseudonym_cap = (MAX_PSEUDONYM_CACHE_ENTRIES / walk_workers).max(1024);
+    if walk_workers <= 1 {
+        let mut out = walk_record_chunk(
             0,
-            &mut ctx,
+            &mut records,
+            &mut per_record_modifications,
+            policy,
+            allow_roots,
+            session_cwd.as_deref(),
+            opts.opaque_ciphertext,
+            &session_id_salt,
+            per_worker_pseudonym_cap,
         );
+        omissions = out.omissions;
+        held_for_review = out.held_for_review;
+        leaves = out.leaves;
+        nested_docs = out.nested_docs;
+        pending_numerics.append(&mut out.pending_numerics);
+    } else {
+        let chunk_size = records.len().div_ceil(walk_workers);
+        let chunk_outputs: Vec<WalkChunkOutput> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(walk_workers);
+            let mut rec_offset = 0usize;
+            for (rec_chunk, mod_chunk) in records
+                .chunks_mut(chunk_size)
+                .zip(per_record_modifications.chunks_mut(chunk_size))
+            {
+                let start_idx = rec_offset;
+                rec_offset += rec_chunk.len();
+                let session_cwd_ref = session_cwd.as_deref();
+                let salt_ref = session_id_salt.as_slice();
+                let opaque = opts.opaque_ciphertext;
+                handles.push(scope.spawn(move || {
+                    walk_record_chunk(
+                        start_idx,
+                        rec_chunk,
+                        mod_chunk,
+                        policy,
+                        allow_roots,
+                        session_cwd_ref,
+                        opaque,
+                        salt_ref,
+                        per_worker_pseudonym_cap,
+                    )
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(v) => v,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                })
+                .collect()
+        });
+
+        let total_leaves: usize = chunk_outputs.iter().map(|c| c.leaves.len()).sum();
+        let total_nested: usize = chunk_outputs.iter().map(|c| c.nested_docs.len()).sum();
+        leaves = Vec::with_capacity(total_leaves);
+        nested_docs = Vec::with_capacity(total_nested);
+        for c in chunk_outputs {
+            let doc_offset = nested_docs.len();
+            held_for_review |= c.held_for_review;
+            for (k, v) in c.omissions {
+                *omissions.entry(k).or_insert(0) += v;
+            }
+            for mut nd in c.nested_docs {
+                if let LeafTarget::Nested(p_idx) = nd.parent {
+                    nd.parent = LeafTarget::Nested(p_idx + doc_offset);
+                }
+                nested_docs.push(nd);
+            }
+            for mut leaf in c.leaves {
+                if let LeafTarget::Nested(d_idx) = leaf.target {
+                    leaf.target = LeafTarget::Nested(d_idx + doc_offset);
+                }
+                leaves.push(leaf);
+            }
+            for mut num in c.pending_numerics {
+                if let LeafTarget::Nested(d_idx) = num.target {
+                    num.target = LeafTarget::Nested(d_idx + doc_offset);
+                }
+                pending_numerics.push(num);
+            }
+        }
+    }
+
+    // Replay numeric PII / context-flagged numeric scalars in exact record order.
+    for num in pending_numerics {
+        let omit = assessment.context(policy, num.rec_idx, &num.atif_pointer, &num.digits);
+        let mut replacement: Option<String> = None;
+        if let Some(label) = num.sensitive_key_label {
+            let should_redact = match label {
+                SpanLabel::Phone => num.digits.len() >= 10,
+                SpanLabel::GovId | SpanLabel::Financial => num.digits.len() >= 9,
+                _ if label.is_secret() => num.digits.len() >= 4,
+                _ => false,
+            };
+            if should_redact
+                && assessment.span(
+                    policy,
+                    label,
+                    num.rec_idx,
+                    &num.atif_pointer,
+                    0..num.digits.len(),
+                    omit,
+                )
+                && !omit
+            {
+                replacement = Some(label.placeholder().to_owned());
+                *omissions
+                    .entry(label.omission_category().to_owned())
+                    .or_insert(0) += 1;
+                per_record_modifications[num.rec_idx].insert(
+                    num.atif_pointer.clone(),
+                    FieldModification {
+                        strategy: "masked",
+                        reason: label.atif_reason(),
+                        code: label.as_code().to_owned(),
+                        count: 1,
+                    },
+                );
+            }
+        }
+        if omit {
+            replacement = Some(omit_context(
+                &mut omissions,
+                &mut per_record_modifications[num.rec_idx],
+                &num.atif_pointer,
+            ));
+        }
+        if let Some(new_val) = replacement {
+            match num.target {
+                LeafTarget::Record(r_idx) => {
+                    if let Some(slot) = records[r_idx].pointer_mut(&num.pointer) {
+                        *slot = Value::String(new_val);
+                    }
+                }
+                LeafTarget::Nested(doc_idx) => {
+                    if let Some(slot) = nested_docs[doc_idx].value.pointer_mut(&num.pointer) {
+                        *slot = Value::String(new_val);
+                        nested_docs[doc_idx].modified = true;
+                    }
+                }
+            }
+        }
     }
 
     // Pass 2: Per-session bounded deduplication cache + batched neural & deterministic detection
     // across all top-level & nested leaves. Identical repeated strings (system prompts, tool
     // definitions, repeated tool outputs/paths) only run through `eg2cpu` + `trace_rules` ONCE.
-    let mut dedup_map: HashMap<&str, usize> = HashMap::new();
+    let est_unique = leaves.len().min(MAX_DEDUP_CACHE_ENTRIES);
+    let mut dedup_map: HashMap<&str, usize> = HashMap::with_capacity(est_unique);
     let mut dedup_bytes: usize = 0;
-    let mut unique_slices: Vec<&str> = Vec::new();
+    let mut unique_slices: Vec<&str> = Vec::with_capacity(est_unique);
     let mut leaf_to_unique: Vec<usize> = Vec::with_capacity(leaves.len());
 
     for leaf in &leaves {
@@ -376,29 +701,61 @@ pub fn assess_jsonl(
         }
     }
 
-    let unique_detected = detector.detect_batch(&unique_slices)?;
+    let (unique_detected, maybe_locked) = detector.detect_batch_with_locked(&unique_slices)?;
 
     // Capture locked credential spans from deterministic credential rules ONCE per unique leaf
-    // so semantic vetoes can never drop a real credential.
-    let unique_locked: Vec<Vec<Span>> = unique_slices
-        .iter()
-        .map(|s| {
-            trace_rules::rule_spans(s)
-                .into_iter()
-                .filter(|sp| sp.label.is_secret())
-                .map(|mut sp| {
-                    sp.locked = !is_obviously_public_shape(&s[sp.start..sp.end]);
-                    sp
-                })
-                .filter(|sp| sp.locked)
-                .collect()
-        })
-        .collect();
+    // so semantic vetoes can never drop a real credential. Built-in detectors (`RulesOnlyDetector`,
+    // `Eg2CpuDetector`) return `Some` from their single rule pass; custom detectors fall back
+    // to a parallel secret-only rule pass.
+    let unique_locked: Vec<Vec<Span>> = match maybe_locked {
+        Some(locked) => locked,
+        None => compute_locked_secret_spans_parallel(&unique_slices),
+    };
+
+    // Sound parallel prefilter for `Assessment::context` text patterns (`INTERNAL`, `REFERENCE`,
+    // and user-supplied `policy` terms) across deduplicated unique leaves so Pass 3 skips
+    // single-threaded regex scans on leaves that cannot possibly match any context rule.
+    let unique_context_text_hit = compute_context_text_hits_parallel(&unique_slices, policy);
 
     // Pass 3: Merge locked credential spans with detector output and write back.
     for (leaf, &u_idx) in leaves.iter().zip(&leaf_to_unique) {
-        let mut combined = unique_detected[u_idx].clone();
-        combined.extend(unique_locked[u_idx].iter().cloned());
+        let det_spans = &unique_detected[u_idx];
+        let lock_spans = &unique_locked[u_idx];
+        let atif_ptr = leaf.atif_pointer();
+        let may_hit_context = unique_context_text_hit[u_idx] || pointer_has_context_field(atif_ptr);
+
+        if det_spans.is_empty() && lock_spans.is_empty() && leaf.sensitive_key_label.is_none() {
+            if !may_hit_context {
+                continue;
+            }
+            let omit = assessment.context(policy, leaf.rec_idx, atif_ptr, &leaf.text);
+            if !omit {
+                continue;
+            }
+            let redacted = omit_context(
+                &mut omissions,
+                &mut per_record_modifications[leaf.rec_idx],
+                atif_ptr,
+            );
+            match leaf.target {
+                LeafTarget::Record(r_idx) => {
+                    if let Some(slot) = records[r_idx].pointer_mut(&leaf.pointer) {
+                        *slot = Value::String(redacted);
+                    }
+                }
+                LeafTarget::Nested(doc_idx) => {
+                    if let Some(slot) = nested_docs[doc_idx].value.pointer_mut(&leaf.pointer) {
+                        *slot = Value::String(redacted);
+                        nested_docs[doc_idx].modified = true;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut combined = Vec::with_capacity(det_spans.len() + lock_spans.len() + 1);
+        combined.extend_from_slice(det_spans);
+        combined.extend_from_slice(lock_spans);
         if let Some(key_label) = leaf.sensitive_key_label
             && !leaf.text.trim().is_empty()
             && !looks_like_reference(leaf.text.trim())
@@ -424,13 +781,17 @@ pub fn assess_jsonl(
         }
         // Re-apply veto respecting locked=true so locked credentials can never be dropped.
         let mut final_spans = merge_spans(trace_rules::apply_veto(combined, &leaf.text));
-        let omit = assessment.context(policy, leaf.rec_idx, &leaf.atif_pointer, &leaf.text);
+        let omit = if may_hit_context {
+            assessment.context(policy, leaf.rec_idx, atif_ptr, &leaf.text)
+        } else {
+            false
+        };
         final_spans.retain(|span| {
             assessment.span(
                 policy,
                 span.label,
                 leaf.rec_idx,
-                &leaf.atif_pointer,
+                atif_ptr,
                 span.start..span.end,
                 omit,
             )
@@ -443,7 +804,7 @@ pub fn assess_jsonl(
             omit_context(
                 &mut omissions,
                 &mut per_record_modifications[leaf.rec_idx],
-                &leaf.atif_pointer,
+                atif_ptr,
             )
         } else {
             apply_spans(&leaf.text, &final_spans)
@@ -470,7 +831,7 @@ pub fn assess_jsonl(
                 .entry(span.label.omission_category().to_owned())
                 .or_insert(0) += 1;
             let entry = per_record_modifications[leaf.rec_idx]
-                .entry(leaf.atif_pointer.clone())
+                .entry(atif_ptr.to_owned())
                 .or_insert_with(|| FieldModification {
                     strategy: "masked",
                     reason: span.label.atif_reason(),
@@ -484,6 +845,15 @@ pub fn assess_jsonl(
             }
         }
     }
+
+    let scanned_string_leaves = leaves.len();
+    drop(unique_context_text_hit);
+    drop(unique_locked);
+    drop(unique_detected);
+    drop(leaf_to_unique);
+    drop(unique_slices);
+    drop(dedup_map);
+    drop(leaves);
 
     // Pass 4: Re-serialize modified nested JSON-in-string documents from innermost to outermost.
     for idx in (0..nested_docs.len()).rev() {
@@ -507,6 +877,7 @@ pub fn assess_jsonl(
             }
         }
     }
+    drop(nested_docs);
 
     let trace = RedactedTrace {
         harness,
@@ -517,10 +888,239 @@ pub fn assess_jsonl(
         opaque_ciphertext_policy: opts.opaque_ciphertext,
         detector_name: detector.name(),
         verified_model_revision: detector.verified_model_revision(),
-        scanned_string_leaves: leaves.len(),
+        scanned_string_leaves,
     };
     assessment.finish(policy, raw_jsonl, &trace, accepted)?;
     Ok(((!assessment.pending()).then_some(trace), assessment))
+}
+
+struct PendingNumeric {
+    rec_idx: usize,
+    target: LeafTarget,
+    pointer: String,
+    atif_pointer: String,
+    digits: String,
+    sensitive_key_label: Option<SpanLabel>,
+}
+
+struct WalkChunkOutput {
+    omissions: BTreeMap<String, usize>,
+    held_for_review: bool,
+    leaves: Vec<LeafEntry>,
+    nested_docs: Vec<NestedDoc>,
+    pending_numerics: Vec<PendingNumeric>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_record_chunk(
+    start_rec_idx: usize,
+    records: &mut [Value],
+    per_record_modifications: &mut [BTreeMap<String, FieldModification>],
+    policy: &Policy,
+    allow_roots: &AllowRoots,
+    session_cwd: Option<&Path>,
+    opaque_policy: OpaqueCiphertextPolicy,
+    session_id_salt: &[u8],
+    pseudonym_cache_cap: usize,
+) -> WalkChunkOutput {
+    let mut omissions: BTreeMap<String, usize> = BTreeMap::new();
+    let mut held_for_review = false;
+    let mut leaves: Vec<LeafEntry> = Vec::with_capacity(records.len());
+    let mut nested_docs: Vec<NestedDoc> = Vec::new();
+    let mut pending_numerics: Vec<PendingNumeric> = Vec::new();
+    let mut safe_meta_cache: HashSet<String> = HashSet::new();
+    let mut pseudonym_cache: HashMap<String, String> = HashMap::new();
+    let mut ptr_buf = String::with_capacity(128);
+    let mut atif_buf = String::with_capacity(128);
+
+    for (local_idx, (record, mods)) in records
+        .iter_mut()
+        .zip(per_record_modifications.iter_mut())
+        .enumerate()
+    {
+        let rec_idx = start_rec_idx + local_idx;
+        ptr_buf.clear();
+        atif_buf.clear();
+        let mut ctx = WalkContext {
+            policy,
+            rec_idx,
+            allow_roots,
+            session_cwd,
+            opaque_policy,
+            session_id_salt,
+            omissions: &mut omissions,
+            modifications: mods,
+            held_for_review: &mut held_for_review,
+            leaves: &mut leaves,
+            nested_docs: &mut nested_docs,
+            pending_numerics: &mut pending_numerics,
+            safe_meta_cache: &mut safe_meta_cache,
+            pseudonym_cache: &mut pseudonym_cache,
+            pseudonym_cache_cap,
+        };
+        walk_collect(
+            record,
+            LeafTarget::Record(rec_idx),
+            &mut ptr_buf,
+            &mut atif_buf,
+            None,
+            0,
+            &mut ctx,
+        );
+    }
+
+    WalkChunkOutput {
+        omissions,
+        held_for_review,
+        leaves,
+        nested_docs,
+        pending_numerics,
+    }
+}
+
+/// Sound SIMD multi-substring prefilter matching a strict superset of `Assessment::context`'s
+/// `INTERNAL` and `REFERENCE` patterns (zero false negatives).
+fn context_text_prefilter_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)internal|confidential|unreleased|codename|\.corp|case[-#]|ticket[-#]|tenant[-_]|customer[-_]",
+        )
+        .expect("static context prefilter regex is valid")
+    })
+}
+
+/// Zero-allocation mirror of the company/customer field-name check in `Assessment::context`.
+fn pointer_has_context_field(pointer: &str) -> bool {
+    for field in pointer.split('/') {
+        let mut buf = [0u8; 20];
+        let mut len = 0usize;
+        let mut overflow = false;
+        for &b in field.as_bytes() {
+            if b == b'-' || b == b'_' {
+                continue;
+            }
+            if len >= buf.len() {
+                overflow = true;
+                break;
+            }
+            buf[len] = b.to_ascii_lowercase();
+            len += 1;
+        }
+        if overflow || !(6..=15).contains(&len) {
+            continue;
+        }
+        if matches!(
+            &buf[..len],
+            b"customer"
+                | b"customers"
+                | b"customerid"
+                | b"customername"
+                | b"customeremail"
+                | b"customercontact"
+                | b"clientname"
+                | b"clientemail"
+                | b"tenantid"
+                | b"tenantname"
+                | b"ticketid"
+                | b"caseid"
+                | b"supportticket"
+                | b"company"
+                | b"companyname"
+                | b"employer"
+                | b"internalhost"
+                | b"internaldomain"
+                | b"privaterepo"
+                | b"projectcodename"
+                | b"internalurl"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn compute_context_text_hits_parallel(unique_slices: &[&str], policy: &Policy) -> Vec<bool> {
+    let pre = context_text_prefilter_regex();
+    let check_one = |s: &str| -> bool { policy.matches_term(s) || pre.is_match(s) };
+
+    let workers = if unique_slices.len() < 128 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, 16)
+    };
+    if workers <= 1 {
+        return unique_slices.iter().map(|s| check_one(s)).collect();
+    }
+
+    let chunk_size = unique_slices.len().div_ceil(workers);
+    let chunks: Vec<Vec<bool>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = unique_slices
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || chunk.iter().map(|s| check_one(s)).collect::<Vec<_>>())
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(v) => v,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+            .collect()
+    });
+
+    let mut out = Vec::with_capacity(unique_slices.len());
+    for chunk in chunks {
+        out.extend(chunk);
+    }
+    out
+}
+
+fn compute_locked_secret_spans_parallel(unique_slices: &[&str]) -> Vec<Vec<Span>> {
+    let locked_one = |s: &str| -> Vec<Span> {
+        let secrets = trace_rules::secret_rule_spans(s);
+        if secrets.is_empty() {
+            return Vec::new();
+        }
+        trace_rules::locked_secret_spans_from(s, &secrets)
+    };
+
+    let workers = if unique_slices.len() < 128 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, 16)
+    };
+    if workers <= 1 {
+        return unique_slices.iter().map(|s| locked_one(s)).collect();
+    }
+
+    let chunk_size = unique_slices.len().div_ceil(workers);
+    let chunks: Vec<Vec<Vec<Span>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = unique_slices
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || chunk.iter().map(|s| locked_one(s)).collect::<Vec<_>>())
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(v) => v,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+            .collect()
+    });
+
+    let mut out = Vec::with_capacity(unique_slices.len());
+    for chunk in chunks {
+        out.extend(chunk);
+    }
+    out
 }
 
 fn omit_context(
@@ -542,7 +1142,6 @@ fn omit_context(
 }
 
 struct WalkContext<'a> {
-    assessment: &'a mut Assessment,
     policy: &'a Policy,
     rec_idx: usize,
     allow_roots: &'a AllowRoots,
@@ -554,13 +1153,44 @@ struct WalkContext<'a> {
     held_for_review: &'a mut bool,
     leaves: &'a mut Vec<LeafEntry>,
     nested_docs: &'a mut Vec<NestedDoc>,
+    pending_numerics: &'a mut Vec<PendingNumeric>,
+    safe_meta_cache: &'a mut HashSet<String>,
+    pseudonym_cache: &'a mut HashMap<String, String>,
+    pseudonym_cache_cap: usize,
+}
+
+impl WalkContext<'_> {
+    fn is_safe_metadata_cached(&mut self, s: &str) -> bool {
+        if self.safe_meta_cache.contains(s) {
+            return true;
+        }
+        if is_safe_metadata_identifier(s) {
+            if self.safe_meta_cache.len() < MAX_SAFE_META_CACHE_ENTRIES {
+                self.safe_meta_cache.insert(s.to_owned());
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pseudonymize_cached(&mut self, raw: &str) -> String {
+        if let Some(cached) = self.pseudonym_cache.get(raw) {
+            return cached.clone();
+        }
+        let out = pseudonymize_source_id(self.session_id_salt, raw);
+        if self.pseudonym_cache.len() < self.pseudonym_cache_cap {
+            self.pseudonym_cache.insert(raw.to_owned(), out.clone());
+        }
+        out
+    }
 }
 
 fn walk_collect(
     val: &mut Value,
     target: LeafTarget,
-    pointer: &str,
-    atif_pointer: &str,
+    ptr_buf: &mut String,
+    atif_buf: &mut String,
     key_name: Option<&str>,
     depth: usize,
     ctx: &mut WalkContext<'_>,
@@ -582,7 +1212,10 @@ fn walk_collect(
                         *v = Value::String("[OMITTED:ignored_file]".to_owned());
                         mutated = true;
                         *ctx.omissions.entry("ignored_file".to_owned()).or_insert(0) += 1;
-                        let child_atif = append_pointer(atif_pointer, content_key);
+                        let atif_len = atif_buf.len();
+                        push_pointer_token(atif_buf, content_key);
+                        let child_atif = atif_buf.clone();
+                        atif_buf.truncate(atif_len);
                         ctx.modifications.insert(
                             child_atif,
                             FieldModification {
@@ -607,48 +1240,54 @@ fn walk_collect(
                         | "custom_tool_call"
                 )
             );
-            let keys: Vec<String> = map.keys().cloned().collect();
-            for k in keys {
-                if let Some(child) = map.get_mut(&k) {
-                    let child_ptr = append_pointer(pointer, &k);
-                    let child_atif = append_pointer(atif_pointer, &k);
-                    let effective_key = if k == "name"
-                        && (is_tool_object
-                            || child_ptr.ends_with("/function/name")
-                            || child_ptr.ends_with("/tool_use/name")
-                            || child_ptr.ends_with("/payload/name"))
-                    {
-                        "tool_name"
-                    } else {
-                        k.as_str()
-                    };
-                    if walk_collect(
-                        child,
-                        target,
-                        &child_ptr,
-                        &child_atif,
-                        Some(effective_key),
-                        depth,
-                        ctx,
-                    ) {
-                        mutated = true;
-                    }
+            for (k, child) in map.iter_mut() {
+                let ptr_len = ptr_buf.len();
+                let atif_len = atif_buf.len();
+                push_pointer_token(ptr_buf, k);
+                push_pointer_token(atif_buf, k);
+                let effective_key = if k == "name"
+                    && (is_tool_object
+                        || ptr_buf.ends_with("/function/name")
+                        || ptr_buf.ends_with("/tool_use/name")
+                        || ptr_buf.ends_with("/payload/name"))
+                {
+                    "tool_name"
+                } else {
+                    k.as_str()
+                };
+                if walk_collect(
+                    child,
+                    target,
+                    ptr_buf,
+                    atif_buf,
+                    Some(effective_key),
+                    depth,
+                    ctx,
+                ) {
+                    mutated = true;
                 }
+                ptr_buf.truncate(ptr_len);
+                atif_buf.truncate(atif_len);
             }
         }
         Value::Array(items) => {
             for (i, item) in items.iter_mut().enumerate() {
-                let child_ptr = format!("{pointer}/{i}");
-                let child_atif = format!("{atif_pointer}/{i}");
-                if walk_collect(item, target, &child_ptr, &child_atif, None, depth, ctx) {
+                let ptr_len = ptr_buf.len();
+                let atif_len = atif_buf.len();
+                let _ = write!(ptr_buf, "/{i}");
+                let _ = write!(atif_buf, "/{i}");
+                if walk_collect(item, target, ptr_buf, atif_buf, None, depth, ctx) {
                     mutated = true;
                 }
+                ptr_buf.truncate(ptr_len);
+                atif_buf.truncate(atif_len);
             }
         }
         Value::String(s) => {
             if s.is_empty() || is_exact_canonical_marker(s) {
                 return false;
             }
+            let pointer = ptr_buf.as_str();
             if is_opaque_ciphertext_field(key_name, pointer) {
                 match ctx.opaque_policy {
                     OpaqueCiphertextPolicy::Omit => {
@@ -658,7 +1297,7 @@ fn walk_collect(
                             .entry("opaque_ciphertext".to_owned())
                             .or_insert(0) += 1;
                         ctx.modifications.insert(
-                            atif_pointer.to_owned(),
+                            atif_buf.clone(),
                             FieldModification {
                                 strategy: "omitted",
                                 reason: "policy",
@@ -677,7 +1316,7 @@ fn walk_collect(
                     .entry("workspace_path".to_owned())
                     .or_insert(0) += 1;
                 ctx.modifications.insert(
-                    atif_pointer.to_owned(),
+                    atif_buf.clone(),
                     FieldModification {
                         strategy: "omitted",
                         reason: "policy",
@@ -687,12 +1326,12 @@ fn walk_collect(
                 );
                 return true;
             }
-            if is_pseudonymized_id_key(key_name) && is_safe_metadata_identifier(s) {
-                *s = pseudonymize_source_id(ctx.session_id_salt, s);
+            if is_pseudonymized_id_key(key_name) && ctx.is_safe_metadata_cached(s) {
+                *s = ctx.pseudonymize_cached(s);
                 return true;
             }
             if is_structural_metadata_key(key_name)
-                && is_safe_metadata_identifier(s)
+                && ctx.is_safe_metadata_cached(s)
                 && !ctx.policy.matches_term(s)
             {
                 return false;
@@ -708,7 +1347,7 @@ fn walk_collect(
                     .or_insert(0) += omitted_count;
                 let entry = ctx
                     .modifications
-                    .entry(atif_pointer.to_owned())
+                    .entry(atif_buf.clone())
                     .or_insert_with(|| FieldModification {
                         strategy: "omitted",
                         reason: "policy",
@@ -733,15 +1372,16 @@ fn walk_collect(
                 let doc_idx = ctx.nested_docs.len();
                 ctx.nested_docs.push(NestedDoc {
                     parent: target,
-                    parent_pointer: pointer.to_owned(),
+                    parent_pointer: ptr_buf.clone(),
                     value: Value::Null,
                     modified: false,
                 });
+                let mut nested_ptr_buf = String::with_capacity(64);
                 let nested_mutated = walk_collect(
                     &mut parsed,
                     LeafTarget::Nested(doc_idx),
-                    "",
-                    atif_pointer,
+                    &mut nested_ptr_buf,
+                    atif_buf,
                     None,
                     depth + 1,
                     ctx,
@@ -751,59 +1391,36 @@ fn walk_collect(
                 return false;
             }
 
+            let atif_opt = if atif_buf.as_str() == ptr_buf.as_str() {
+                None
+            } else {
+                Some(atif_buf.clone())
+            };
             ctx.leaves.push(LeafEntry {
                 rec_idx: ctx.rec_idx,
                 target,
-                pointer: pointer.to_owned(),
-                atif_pointer: atif_pointer.to_owned(),
+                pointer: ptr_buf.clone(),
+                atif_pointer: atif_opt,
                 text: s.clone(),
                 sensitive_key_label: key_name.and_then(sensitive_key_label),
             });
         }
         Value::Number(num) => {
             // Gate 1: Numeric PII scalars (e.g., `"phone": 15551234567`, `"ssn": 123456789`)
-            // are replaced with valid typed JSON string placeholders without breaking JSON syntax.
+            // and numbers inside company/customer context fields or matching policy terms
+            // are queued for deterministic main-thread `Assessment` evaluation & replacement.
+            let sensitive = key_name.and_then(sensitive_key_label);
+            let ctx_field = pointer_has_context_field(atif_buf.as_str());
             let digits = num.to_string();
-            let omit = ctx
-                .assessment
-                .context(ctx.policy, ctx.rec_idx, atif_pointer, &digits);
-            if let Some(label) = key_name.and_then(sensitive_key_label) {
-                let should_redact = match label {
-                    SpanLabel::Phone => digits.len() >= 10,
-                    SpanLabel::GovId | SpanLabel::Financial => digits.len() >= 9,
-                    _ if label.is_secret() => digits.len() >= 4,
-                    _ => false,
-                };
-                if should_redact
-                    && ctx.assessment.span(
-                        ctx.policy,
-                        label,
-                        ctx.rec_idx,
-                        atif_pointer,
-                        0..digits.len(),
-                        omit,
-                    )
-                    && !omit
-                {
-                    *val = Value::String(label.placeholder().to_owned());
-                    mutated = true;
-                    *ctx.omissions
-                        .entry(label.omission_category().to_owned())
-                        .or_insert(0) += 1;
-                    ctx.modifications.insert(
-                        atif_pointer.to_owned(),
-                        FieldModification {
-                            strategy: "masked",
-                            reason: label.atif_reason(),
-                            code: label.as_code().to_owned(),
-                            count: 1,
-                        },
-                    );
-                }
-            }
-            if omit {
-                *val = Value::String(omit_context(ctx.omissions, ctx.modifications, atif_pointer));
-                mutated = true;
+            if sensitive.is_some() || ctx_field || ctx.policy.matches_term(&digits) {
+                ctx.pending_numerics.push(PendingNumeric {
+                    rec_idx: ctx.rec_idx,
+                    target,
+                    pointer: ptr_buf.clone(),
+                    atif_pointer: atif_buf.clone(),
+                    digits,
+                    sensitive_key_label: sensitive,
+                });
             }
         }
         Value::Null | Value::Bool(_) => {}
@@ -863,17 +1480,6 @@ fn looks_like_reference(v: &str) -> bool {
         || matches!(v, "null" | "None" | "true" | "false" | "...")
 }
 
-fn is_obviously_public_shape(slice: &str) -> bool {
-    let t = slice.trim();
-    t.starts_with("pk_test_")
-        || t.starts_with("pk_live_")
-        || t.starts_with("ssh-ed25519 ")
-        || t.starts_with("ssh-rsa ")
-        || t.starts_with("data:")
-        || t.starts_with("sha256-")
-        || t.starts_with("sha512-")
-}
-
 /// Return `true` ONLY when `s` is an exact single canonical placeholder token
 /// (e.g. `"[OMITTED:opaque_ciphertext]"` or `"[REDACTED:EMAIL]"`), never when an
 /// untrusted string merely starts with `[REDACTED:` followed by smuggled text.
@@ -901,15 +1507,31 @@ fn media_data_uri_regex() -> &'static Regex {
     })
 }
 
+#[inline]
+fn contains_base64_marker(bytes: &[u8]) -> bool {
+    let m = 8;
+    if bytes.len() < m {
+        return false;
+    }
+    let limit = bytes.len() - m + 1;
+    let mut pos = 0usize;
+    while pos < limit {
+        let Some(rel) = bytes[pos..limit].iter().position(|&b| b == b';') else {
+            return false;
+        };
+        let hit = pos + rel;
+        if bytes[hit..hit + m].eq_ignore_ascii_case(b";base64,") {
+            return true;
+        }
+        pos = hit + 1;
+    }
+    false
+}
+
 /// Replace base64-encoded binary/media data URIs with `[OMITTED:media_data_uri]`
 /// in place, returning the number of omitted URIs if any were replaced.
 fn omit_media_data_uris(s: &mut String) -> Option<usize> {
-    if s.len() < 80
-        || !s
-            .as_bytes()
-            .windows(8)
-            .any(|w| w.eq_ignore_ascii_case(b";base64,"))
-    {
+    if s.len() < 80 || !contains_base64_marker(s.as_bytes()) {
         return None;
     }
     let rx = media_data_uri_regex();
@@ -953,43 +1575,54 @@ fn is_opaque_ciphertext_field(key_name: Option<&str>, pointer: &str) -> bool {
 #[must_use]
 pub fn extract_all_workspace_paths(val: &Value) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    collect_workspace_paths_rec(val, None, "", &mut out);
+    let mut ptr_buf = String::with_capacity(128);
+    let _ = visit_workspace_path_strs(val, None, &mut ptr_buf, &mut |trimmed| {
+        let path = crate::provenance::normalize_workspace_path_for_check(trimmed);
+        if !out.contains(&path) {
+            out.push(path);
+        }
+        Ok::<(), ()>(())
+    });
     out
 }
 
-fn collect_workspace_paths_rec(
+fn visit_workspace_path_strs<E, F>(
     val: &Value,
     key_name: Option<&str>,
-    pointer: &str,
-    out: &mut Vec<PathBuf>,
-) {
+    ptr_buf: &mut String,
+    visitor: &mut F,
+) -> Result<(), E>
+where
+    F: FnMut(&str) -> Result<(), E>,
+{
     match val {
         Value::String(s) => {
-            if is_workspace_path_field(key_name, pointer) {
+            if is_workspace_path_field(key_name, ptr_buf.as_str()) {
                 let trimmed = s.trim();
                 if !trimmed.is_empty() {
-                    let path = crate::provenance::normalize_workspace_path_for_check(trimmed);
-                    if !out.contains(&path) {
-                        out.push(path);
-                    }
+                    visitor(trimmed)?;
                 }
             }
         }
         Value::Array(arr) => {
             for (i, item) in arr.iter().enumerate() {
-                let child_ptr = format!("{pointer}/{i}");
-                collect_workspace_paths_rec(item, None, &child_ptr, out);
+                let prev = ptr_buf.len();
+                let _ = write!(ptr_buf, "/{i}");
+                visit_workspace_path_strs(item, None, ptr_buf, visitor)?;
+                ptr_buf.truncate(prev);
             }
         }
         Value::Object(map) => {
             for (k, v) in map {
-                let escaped = k.replace('~', "~0").replace('/', "~1");
-                let child_ptr = format!("{pointer}/{escaped}");
-                collect_workspace_paths_rec(v, Some(k.as_str()), &child_ptr, out);
+                let prev = ptr_buf.len();
+                push_pointer_token(ptr_buf, k);
+                visit_workspace_path_strs(v, Some(k.as_str()), ptr_buf, visitor)?;
+                ptr_buf.truncate(prev);
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Return `true` if this string field carries identifying host/project/worktree
@@ -1067,12 +1700,19 @@ fn is_pseudonymized_id_key(key_name: Option<&str>) -> bool {
 
 fn pseudonymize_source_id(salt: &[u8], raw: &str) -> String {
     use sha2::{Digest, Sha256};
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hasher = Sha256::new();
     hasher.update(salt);
     hasher.update(b":");
     hasher.update(raw.as_bytes());
-    let hex = format!("{:x}", hasher.finalize());
-    format!("id_{}", &hex[..16])
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(19);
+    out.push_str("id_");
+    for &b in &digest[..8] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
 }
 
 /// Safe structural enum/model/harness keys kept verbatim when their values pass
@@ -1138,9 +1778,20 @@ pub(crate) fn is_safe_metadata_identifier(val: &str) -> bool {
     trace_rules::rule_spans(val).is_empty()
 }
 
-fn append_pointer(base: &str, token: &str) -> String {
-    let escaped = token.replace('~', "~0").replace('/', "~1");
-    format!("{base}/{escaped}")
+#[inline]
+fn push_pointer_token(buf: &mut String, token: &str) {
+    buf.push('/');
+    if !token.as_bytes().iter().any(|&b| b == b'~' || b == b'/') {
+        buf.push_str(token);
+        return;
+    }
+    for ch in token.chars() {
+        match ch {
+            '~' => buf.push_str("~0"),
+            '/' => buf.push_str("~1"),
+            other => buf.push(other),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1696,6 +2347,118 @@ mod tests {
                 ),
                 "expected outside_allow_roots for `{bad_uri}`, got {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn parallel_parse_preserves_first_line_error_determinism_and_unicode_escape_checks() {
+        let dir = tempdir().expect("tempdir");
+        let allowed = dir.path().join("allowed_repo");
+        let outside = dir.path().join("outside_repo");
+        fs::create_dir_all(&allowed).expect("mkdir allowed");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        let trace_path = allowed.join("large.jsonl");
+        let allow = AllowRoots::try_new(std::slice::from_ref(&allowed)).expect("allow");
+
+        // Build > 300 KiB JSONL (exceeds PARALLEL_PARSE_MIN_BYTES = 256 KiB and 128 unique leaves).
+        let pad = "a".repeat(300);
+        let mut lines: Vec<String> = (0..1100)
+            .map(|i| {
+                let extra = if i % 50 == 0 {
+                    format!(" contact user{i}@example.org")
+                } else {
+                    String::new()
+                };
+                serde_json::json!({
+                    "type": "user",
+                    "cwd": allowed.display().to_string(),
+                    "message": {
+                        "role": "user",
+                        "content": format!("line-{i}: {pad}{extra}")
+                    }
+                })
+                .to_string()
+            })
+            .collect();
+        let valid_raw = lines.join("\n") + "\n";
+        assert!(valid_raw.len() > PARALLEL_PARSE_MIN_BYTES);
+
+        validate_jsonl_allow_roots(&valid_raw, &trace_path, &allow)
+            .expect("valid large trace must pass parallel validation");
+        let redacted = redact_jsonl(
+            &valid_raw,
+            &trace_path,
+            &allow,
+            &RulesOnlyDetector,
+            RedactOptions {
+                opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+            },
+        )
+        .expect("valid large trace must redact");
+        assert_eq!(redacted.records.len(), 1100);
+        assert_eq!(redacted.omissions.get("pii_redacted"), Some(&22));
+        assert_eq!(redacted.omissions.get("workspace_path"), Some(&1100));
+
+        // Inject errors in BOTH an early chunk (line 51, 1-based) and a late chunk (line 951, 1-based):
+        // must deterministically report the earliest line (line 51)!
+        let mut multi_err = lines.clone();
+        multi_err[50] = serde_json::json!({
+            "type": "user",
+            "cwd": outside.display().to_string(),
+            "message": { "role": "user", "content": "early escape" }
+        })
+        .to_string();
+        multi_err[950] = "{not valid json".to_owned();
+        let multi_err_raw = multi_err.join("\n") + "\n";
+        for err in [
+            validate_jsonl_allow_roots(&multi_err_raw, &trace_path, &allow)
+                .expect_err("validate must fail on earliest line"),
+            redact_jsonl(
+                &multi_err_raw,
+                &trace_path,
+                &allow,
+                &RulesOnlyDetector,
+                RedactOptions {
+                    opaque_ciphertext: OpaqueCiphertextPolicy::Omit,
+                },
+            )
+            .expect_err("redact must fail on earliest line"),
+        ] {
+            match err {
+                CollectorError::SafetyBlock {
+                    code: "outside_allow_roots",
+                    message,
+                    ..
+                } => {
+                    assert!(
+                        message.contains("record 51 "),
+                        "expected earliest line error (record 51), got: {message}"
+                    );
+                }
+                other => panic!("expected SafetyBlock for record 51, got {other:?}"),
+            }
+        }
+
+        // Unicode-escaped key `"\u0063wd"` pointing outside allow_root in a late chunk must fail closed!
+        lines[900] = format!(
+            "{{\"type\":\"user\",\"\\u0063wd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}",
+            outside.display()
+        );
+        let escaped_raw = lines.join("\n") + "\n";
+        let err = validate_jsonl_allow_roots(&escaped_raw, &trace_path, &allow)
+            .expect_err("unicode-escaped cwd outside allow_root must fail closed");
+        match err {
+            CollectorError::SafetyBlock {
+                code: "outside_allow_roots",
+                message,
+                ..
+            } => {
+                assert!(
+                    message.contains("record 901 "),
+                    "expected record 901 for unicode-escaped cwd, got: {message}"
+                );
+            }
+            other => panic!("expected SafetyBlock for record 901, got {other:?}"),
         }
     }
 }
