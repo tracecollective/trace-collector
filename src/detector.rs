@@ -514,12 +514,6 @@ impl Eg2CpuDetector {
     }
 
     fn model_spans_batch(&self, texts: &[&str]) -> Result<Vec<Vec<Span>>, CollectorError> {
-        struct WindowRef {
-            text_idx: usize,
-            ids: Vec<u32>,
-            offsets: Vec<(usize, usize)>,
-        }
-
         let mut windows: Vec<WindowRef> = Vec::new();
         for (text_idx, &text) in texts.iter().enumerate() {
             if text.trim().is_empty() {
@@ -539,29 +533,71 @@ impl Eg2CpuDetector {
             return Ok(per_text);
         }
 
-        let use_full_scheduler = std::env::var_os("EG2_MAX_IN_FLIGHT").is_some();
-        if use_full_scheduler {
-            let id_slices: Vec<&[u32]> = windows.iter().map(|w| w.ids.as_slice()).collect();
-            let tag_batches = self.model.classify_tokens_batch(&id_slices, &self.head);
-            for (win, tags) in windows.iter().zip(tag_batches.iter()) {
-                let text = texts[win.text_idx];
-                let spans = decode_bio_spans(tags, &win.offsets, text);
-                per_text[win.text_idx].extend(spans);
-            }
+        let batch_size = if std::env::var_os("EG2_MAX_IN_FLIGHT").is_some() {
+            WINDOW_GROUP_SIZE
         } else {
-            for chunk in windows.chunks(BATCH_CHUNK_SIZE) {
-                let id_slices: Vec<&[u32]> = chunk.iter().map(|w| w.ids.as_slice()).collect();
-                let tag_batches = self.model.classify_tokens_batch(&id_slices, &self.head);
-                for (win, tags) in chunk.iter().zip(tag_batches.iter()) {
-                    let text = texts[win.text_idx];
-                    let spans = decode_bio_spans(tags, &win.offsets, text);
-                    per_text[win.text_idx].extend(spans);
-                }
-            }
+            BATCH_CHUNK_SIZE
+        };
+        for group in windows.chunks(WINDOW_GROUP_SIZE) {
+            classify_windows(group, texts, &mut per_text, batch_size, |batch| {
+                self.model.classify_tokens_batch(batch, &self.head)
+            })?;
         }
-
         Ok(per_text)
     }
+}
+
+// Bound temporary predictions to at most 4096 * 512 u32 tags (8 MiB).
+const WINDOW_GROUP_SIZE: usize = 4096;
+
+struct WindowRef {
+    text_idx: usize,
+    ids: Vec<u32>,
+    offsets: Vec<(usize, usize)>,
+}
+
+// Within one detector call the classifier sees only the complete, framed token
+// sequence. Reuse its tags on exact equality, never byte offsets or final spans.
+// Even a single changed token can affect every prediction in its window.
+fn classify_windows(
+    windows: &[WindowRef],
+    texts: &[&str],
+    per_text: &mut [Vec<Span>],
+    batch_size: usize,
+    mut classify: impl FnMut(&[&[u32]]) -> Vec<Vec<u32>>,
+) -> Result<(), CollectorError> {
+    let mut index = std::collections::HashMap::new();
+    let mut unique = Vec::new();
+    let mut order = Vec::with_capacity(windows.len());
+    for win in windows {
+        let ids = win.ids.as_slice();
+        let slot = index.entry(ids).or_insert_with(|| {
+            unique.push(ids);
+            unique.len() - 1
+        });
+        order.push(*slot);
+    }
+
+    let mut predictions = Vec::with_capacity(unique.len());
+    for batch in unique.chunks(batch_size) {
+        let tags = classify(batch);
+        if tags.len() != batch.len()
+            || tags
+                .iter()
+                .zip(batch)
+                .any(|(row, ids)| row.len() != ids.len())
+        {
+            return Err(CollectorError::Detector(
+                "incomplete token predictions".into(),
+            ));
+        }
+        predictions.extend(tags);
+    }
+    for (win, slot) in windows.iter().zip(order) {
+        let spans = decode_bio_spans(&predictions[slot], &win.offsets, texts[win.text_idx]);
+        per_text[win.text_idx].extend(spans);
+    }
+    Ok(())
 }
 
 /// Compute a deterministic SHA-256 bundle digest over the 4 public upstream
@@ -1010,6 +1046,61 @@ pub fn resolve_model_dir(explicit: Option<&Path>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuse_exact_token_predictions_with_each_occurrences_offsets_in_order() {
+        let texts = ["Alice bob Alice", "é Alice"];
+        let window = |text_idx, token, start, end| WindowRef {
+            text_idx,
+            ids: vec![2, token, 1],
+            offsets: vec![(0, 0), (start, end), (0, 0)],
+        };
+        let windows = [
+            window(0, 42, 0, 5),
+            window(0, 43, 6, 9),
+            window(0, 42, 10, 15),
+            window(1, 42, 3, 8),
+        ];
+        let mut predictions = vec![vec![], vec![]];
+        let mut seen = vec![];
+        classify_windows(&windows, &texts, &mut predictions, 1, |batch| {
+            assert_eq!(batch.len(), 1);
+            seen.push(batch[0][1]);
+            vec![vec![0, if batch[0][1] == 42 { 1 } else { 7 }, 0]]
+        })
+        .expect("complete");
+        assert_eq!(seen, [42, 43]);
+        let spans: Vec<_> = predictions
+            .iter()
+            .flatten()
+            .map(|s| (s.start, s.end, s.label))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (0, 5, SpanLabel::Person),
+                (6, 9, SpanLabel::Email),
+                (10, 15, SpanLabel::Person),
+                (3, 8, SpanLabel::Person),
+            ]
+        );
+    }
+
+    #[test]
+    fn reject_incomplete_classification() {
+        let win = WindowRef {
+            text_idx: 0,
+            ids: vec![1],
+            offsets: vec![(0, 1)],
+        };
+        for tags in [vec![], vec![vec![]]] {
+            let result =
+                classify_windows(std::slice::from_ref(&win), &["a"], &mut [vec![]], 6, |_| {
+                    tags.clone()
+                });
+            assert!(matches!(result, Err(CollectorError::Detector(_))));
+        }
+    }
 
     #[test]
     fn rules_redact_secrets_and_veto_public_shapes() {
