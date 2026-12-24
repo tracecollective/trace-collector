@@ -169,18 +169,11 @@ pub fn discover_sessions(
     let mut skipped_outside_roots = 0usize;
 
     for (expected_harness, path) in &candidate_files {
-        let Ok(meta) = inspect_session_metadata(path, *expected_harness) else {
+        let Ok(Some(meta)) = inspect_session_metadata(path, *expected_harness, allow_roots) else {
             skipped_outside_roots += 1;
             continue;
         };
-        let Some(cwd) = meta.cwds.first().cloned() else {
-            skipped_outside_roots += 1;
-            continue;
-        };
-        if !meta.cwds.iter().all(|p| allow_roots.contains(p)) {
-            skipped_outside_roots += 1;
-            continue;
-        }
+        let cwd = meta.cwd;
         let cwd_ignored = allow_roots.is_ignored(&cwd, None);
         sessions.push(DiscoveredSession {
             harness: meta.harness,
@@ -281,34 +274,55 @@ fn read_signals(s: &DiscoveredSession, allow_roots: &AllowRoots) -> Option<Sessi
 struct SessionMeta {
     harness: Harness,
     session_id: Option<String>,
-    cwds: Vec<PathBuf>,
+    cwd: PathBuf,
     size_bytes: u64,
     record_count: usize,
 }
 
-fn inspect_session_metadata(path: &Path, hint: Harness) -> Result<SessionMeta, CollectorError> {
-    let size_bytes = fs::metadata(path).map_or(0, |m| m.len());
-    let file = File::open(path).map_err(|e| CollectorError::io(path, e))?;
-    let reader = BufReader::new(file);
+fn inspect_session_metadata(
+    path: &Path,
+    hint: Harness,
+    allow_roots: &AllowRoots,
+) -> std::io::Result<Option<SessionMeta>> {
+    let file = File::open(path)?;
+    let size_bytes = file.metadata().map_or(0, |m| m.len());
+    read_session_metadata(BufReader::new(file), hint, allow_roots, size_bytes)
+}
 
+fn read_session_metadata(
+    mut reader: impl BufRead,
+    hint: Harness,
+    allow_roots: &AllowRoots,
+    size_bytes: u64,
+) -> std::io::Result<Option<SessionMeta>> {
+    const HEADER_RECORDS: usize = 16;
     let mut cwds: Vec<PathBuf> = Vec::new();
     let mut session_id: Option<String> = None;
     let mut harness = hint;
     let mut record_count = 0usize;
 
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|e| CollectorError::io(path, e))?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         record_count += 1;
-        // Inspect the first 16 lines to collect all workspace paths, session_id, and harness dialect.
-        if record_count <= 16
+        // Only the first 16 nonblank records provide discovery metadata.
+        // An allowed path never ends validation early, but any denied path
+        // is conclusive. No need to count the rest of a rejected session.
+        if record_count <= HEADER_RECORDS
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
         {
             for found_cwd in crate::redactor::extract_all_workspace_paths(&val) {
                 if !cwds.contains(&found_cwd) {
+                    if !allow_roots.contains(&found_cwd) {
+                        return Ok(None);
+                    }
                     cwds.push(found_cwd);
                 }
             }
@@ -324,15 +338,18 @@ fn inspect_session_metadata(path: &Path, hint: Harness) -> Result<SessionMeta, C
                 harness = detect_harness_from_value(&val);
             }
         }
+        if record_count == HEADER_RECORDS && cwds.is_empty() {
+            return Ok(None);
+        }
     }
 
-    Ok(SessionMeta {
+    Ok(cwds.into_iter().next().map(|cwd| SessionMeta {
         harness,
         session_id,
-        cwds,
+        cwd,
         size_bytes,
         record_count,
-    })
+    }))
 }
 
 /// Extract a session `cwd` / `project_path` / `workspace` from a JSONL record.
@@ -479,6 +496,44 @@ pub fn format_discovery_table(report: &DiscoveryReport) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn rejected_headers_do_not_consume_the_tail() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("allowed");
+        fs::create_dir(&root).expect("mkdir");
+        let roots = AllowRoots::try_new(std::slice::from_ref(&root)).expect("roots");
+        let allowed = serde_json::json!({"cwd": root});
+        let denied = serde_json::json!({"payload":{"cwd":dir.path()}});
+        for header in [
+            format!("{denied}\n"),
+            format!("{allowed}\n{}{denied}\n", "{}\n".repeat(14)),
+            "{}\n".repeat(16),
+        ] {
+            let input = format!("{header}unread");
+            let mut reader = input.as_bytes();
+            let result =
+                read_session_metadata(&mut reader, Harness::Codex, &roots, 0).expect("read");
+            assert!(result.is_none());
+            assert_eq!(reader, b"unread");
+        }
+    }
+
+    #[test]
+    fn discovery_counts_nonblank_records_and_validates_the_full_header() {
+        let dir = tempdir().expect("tempdir");
+        let roots = AllowRoots::try_new(&[dir.path().to_owned()]).expect("roots");
+        let last = serde_json::json!({"cwd":dir.path(),"session_id":"late"});
+        let input = format!("{}{last}\n \r\n{{}}", "  \n{}\r\n".repeat(15));
+        let meta = read_session_metadata(input.as_bytes(), Harness::Codex, &roots, 0)
+            .expect("read")
+            .expect("accepted");
+        assert_eq!(meta.session_id.as_deref(), Some("late"));
+        assert_eq!(meta.record_count, 17);
+        let mut invalid = input.into_bytes();
+        invalid.push(0xff);
+        assert!(read_session_metadata(invalid.as_slice(), Harness::Codex, &roots, 0).is_err());
+    }
 
     #[test]
     fn discover_filters_strictly_to_allow_roots() {
