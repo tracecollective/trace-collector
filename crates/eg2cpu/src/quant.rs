@@ -24,10 +24,11 @@ pub enum WeightMode {
 pub fn weight_mode() -> WeightMode {
     static MODE: OnceLock<WeightMode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("EG2_WEIGHTS").as_deref() {
+        Ok("bf16") | Ok("f16") => WeightMode::Bf16,
         Ok("int8_pc") => WeightMode::Int8,
-        Ok("int8") | Ok("i8") | Ok("int8_g64") => WeightMode::Int8G64,
         Ok("q4") | Ok("int4") | Ok("i4") => WeightMode::Q4,
-        _ => WeightMode::Bf16,
+        // Default to INT8-G64 (also selected explicitly by "int8" | "i8" | "int8_g64").
+        _ => WeightMode::Int8G64,
     })
 }
 

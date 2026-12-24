@@ -203,7 +203,8 @@ pub struct SessionSignals {
     /// Tool results that say whether they succeeded. Zero means "unknown", not "no errors".
     pub tool_results_with_status: usize,
     pub tool_errors: usize,
-    /// Status of the last tool result that reported one.
+    /// Status of the last tool result (`None` when the last tool result had no recorded outcome
+    /// or there were no tool results).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_tool_errored: Option<bool>,
     /// Last recognized stop reason. Describes a turn, not whether the task succeeded.
@@ -251,16 +252,20 @@ impl SignalCounter {
             return;
         }
         let s = &mut self.signals;
-        let mut statuses: Vec<bool> = extract_tool_results(rec)
-            .iter()
-            .filter_map(|r| r.errored)
-            .collect();
+        let tool_results = extract_tool_results(rec);
         let actions = extract_actions(rec);
+        let mut statuses: Vec<bool> = tool_results.iter().filter_map(|r| r.errored).collect();
         statuses.extend(actions.iter().filter_map(|a| a.errored));
         s.tool_calls += actions.len();
         s.tool_results_with_status += statuses.len();
         s.tool_errors += statuses.iter().filter(|e| **e).count();
-        s.last_tool_errored = statuses.last().copied().or(s.last_tool_errored);
+        if let Some(last_result) = tool_results.last() {
+            s.last_tool_errored = last_result.errored;
+        } else if let Some(last_action_status) =
+            actions.iter().filter_map(|a| a.errored).next_back()
+        {
+            s.last_tool_errored = Some(last_action_status);
+        }
 
         if rec.get("type").and_then(Value::as_str) == Some("event_msg")
             && rec.pointer("/payload/type").and_then(Value::as_str) == Some("user_message")
@@ -536,5 +541,16 @@ mod tests {
         ]);
         assert_eq!(s.user_turns, 1);
         assert_eq!((s.tool_results_with_status, s.last_tool_errored), (0, None));
+    }
+
+    #[test]
+    fn unknown_subsequent_tool_result_clears_stale_last_tool_errored() {
+        let s = count(&[
+            json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "Exit code: 1\nOutput:\nfailed"}}),
+            json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c2", "output": [{"type": "input_text", "text": "Script completed\nOutput:\n"}, {"type": "input_text", "text": "plain output"}]}}),
+        ]);
+        assert_eq!(s.tool_errors, 1);
+        assert_eq!(s.tool_results_with_status, 1);
+        assert_eq!(s.last_tool_errored, None);
     }
 }
