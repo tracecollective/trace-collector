@@ -506,15 +506,17 @@ impl Assessment {
     }
 
     pub fn describe(&self) -> String {
+        use std::fmt::Write as _;
         let mut s = format!(
             "{} records assessed. Heuristic findings only.\n",
             self.records
         );
         for (label, finding) in &self.findings {
-            s.push_str(&format!(
-                "  {} / {}  {}  {} matches, records {:?}\n",
+            let _ = writeln!(
+                &mut s,
+                "  {} / {}  {}  {} matches, records {:?}",
                 finding.group, label, finding.action, finding.count, finding.sample_records
-            ));
+            );
         }
         if self.pending() {
             s.push_str(&self.donor_prompt());

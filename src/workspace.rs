@@ -1253,8 +1253,12 @@ impl Workspace {
     }
 
     fn remove_staged_artifacts(&self, sid: &str) {
+        let mut name = String::with_capacity(sid.len() + 24);
         for suffix in [".prepared.jsonl", ".prepared.json", ".prepared.report.json"] {
-            let target = self.prepared_dir.join(format!("{sid}{suffix}"));
+            name.clear();
+            name.push_str(sid);
+            name.push_str(suffix);
+            let target = self.prepared_dir.join(&name);
             if let Ok(meta) = fs::symlink_metadata(&target)
                 && !meta.file_type().is_symlink()
             {
@@ -1279,7 +1283,7 @@ pub fn format_sessions_table(items: &[SessionRecord]) -> String {
         "OMISSIONS",
         "NOTES",
     ];
-    let rows: Vec<Vec<String>> = items
+    let rows: Vec<[String; 7]> = items
         .iter()
         .map(|item| {
             let omissions_total: usize = item.omission_counts.values().sum();
@@ -1296,7 +1300,7 @@ pub fn format_sessions_table(items: &[SessionRecord]) -> String {
                 "-".to_owned()
             };
             let notes_trunc: String = notes.chars().take(48).collect();
-            vec![
+            [
                 item.session_id.clone(),
                 item.agent.clone(),
                 item.status.as_str().to_owned(),
@@ -1317,10 +1321,10 @@ pub fn format_grep_table(matches: &[GrepMatch]) -> String {
         return "No matches in prepared workspace traces.\n".to_owned();
     }
     let headers = ["SESSION", "STATUS", "LINE", "EXCERPT"];
-    let rows: Vec<Vec<String>> = matches
+    let rows: Vec<[String; 4]> = matches
         .iter()
         .map(|m| {
-            vec![
+            [
                 m.session_id.clone(),
                 m.status.as_str().to_owned(),
                 m.line.to_string(),
@@ -1331,38 +1335,42 @@ pub fn format_grep_table(matches: &[GrepMatch]) -> String {
     format_ascii_table(&headers, &rows)
 }
 
-fn format_ascii_table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+fn format_ascii_table<const N: usize>(headers: &[&str; N], rows: &[[String; N]]) -> String {
+    use std::fmt::Write as _;
+
+    let mut widths = [0usize; N];
+    for (w, h) in widths.iter_mut().zip(headers.iter()) {
+        *w = h.len();
+    }
     for row in rows {
-        for (idx, cell) in row.iter().enumerate() {
-            if let Some(w) = widths.get_mut(idx) {
-                *w = (*w).max(cell.len());
-            }
+        for (w, cell) in widths.iter_mut().zip(row.iter()) {
+            *w = (*w).max(cell.len());
         }
     }
 
     let mut out = String::new();
-    for (i, h) in headers.iter().enumerate() {
+    for (i, (&h, &w)) in headers.iter().zip(widths.iter()).enumerate() {
         if i > 0 {
             out.push_str("  ");
         }
-        out.push_str(&format!("{h:<width$}", width = widths[i]));
+        let _ = write!(&mut out, "{h:<width$}", width = w);
     }
     out.push('\n');
-    for (i, w) in widths.iter().enumerate() {
+    for (i, &w) in widths.iter().enumerate() {
         if i > 0 {
             out.push_str("  ");
         }
-        out.push_str(&"-".repeat(*w));
+        for _ in 0..w {
+            out.push('-');
+        }
     }
     out.push('\n');
     for row in rows {
-        for (i, w) in widths.iter().enumerate() {
+        for (i, (cell, &w)) in row.iter().zip(widths.iter()).enumerate() {
             if i > 0 {
                 out.push_str("  ");
             }
-            let cell = row.get(i).map_or("", String::as_str);
-            out.push_str(&format!("{cell:<width$}", width = *w));
+            let _ = write!(&mut out, "{cell:<width$}", width = w);
         }
         out.push('\n');
     }

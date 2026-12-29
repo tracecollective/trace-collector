@@ -165,16 +165,20 @@ fn split_jsonl_chunks(raw_jsonl: &str, max_workers: usize) -> Vec<(&str, usize)>
     let mut line_offset = 0usize;
     while pos < n {
         let ideal_end = pos.saturating_add(chunk_size);
-        let end = if ideal_end >= n {
-            n
-        } else {
-            match bytes[ideal_end..].iter().position(|&b| b == b'\n') {
+        let end = match bytes.get(ideal_end..) {
+            None => n,
+            Some(tail) => match tail.iter().position(|&b| b == b'\n') {
                 Some(rel) => ideal_end + rel + 1,
                 None => n,
-            }
+            },
         };
-        let slice = &raw_jsonl[pos..end];
-        let nl_count = bytes[pos..end].iter().filter(|&&b| b == b'\n').count();
+        let slice = raw_jsonl.get(pos..end).unwrap_or_default();
+        let nl_count = bytes
+            .get(pos..end)
+            .unwrap_or_default()
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
         chunks.push((slice, line_offset));
         line_offset += nl_count;
         pos = end;
@@ -637,38 +641,43 @@ pub fn assess_jsonl(
                 && !omit
             {
                 replacement = Some(label.placeholder().to_owned());
-                *omissions
-                    .entry(label.omission_category().to_owned())
-                    .or_insert(0) += 1;
-                per_record_modifications[num.rec_idx].insert(
-                    num.atif_pointer.clone(),
-                    FieldModification {
-                        strategy: "masked",
-                        reason: label.atif_reason(),
-                        code: label.as_code().to_owned(),
-                        count: 1,
-                    },
-                );
+                let cat = label.omission_category();
+                if let Some(cnt) = omissions.get_mut(cat) {
+                    *cnt += 1;
+                } else {
+                    omissions.insert(cat.to_owned(), 1);
+                }
+                if let Some(rec_mods) = per_record_modifications.get_mut(num.rec_idx) {
+                    rec_mods.insert(
+                        num.atif_pointer.clone(),
+                        FieldModification {
+                            strategy: "masked",
+                            reason: label.atif_reason(),
+                            code: label.as_code().to_owned(),
+                            count: 1,
+                        },
+                    );
+                }
             }
         }
-        if omit {
-            replacement = Some(omit_context(
-                &mut omissions,
-                &mut per_record_modifications[num.rec_idx],
-                &num.atif_pointer,
-            ));
+        if omit && let Some(rec_mods) = per_record_modifications.get_mut(num.rec_idx) {
+            replacement = Some(omit_context(&mut omissions, rec_mods, &num.atif_pointer));
         }
         if let Some(new_val) = replacement {
             match num.target {
                 LeafTarget::Record(r_idx) => {
-                    if let Some(slot) = records[r_idx].pointer_mut(&num.pointer) {
+                    if let Some(rec) = records.get_mut(r_idx)
+                        && let Some(slot) = rec.pointer_mut(&num.pointer)
+                    {
                         *slot = Value::String(new_val);
                     }
                 }
                 LeafTarget::Nested(doc_idx) => {
-                    if let Some(slot) = nested_docs[doc_idx].value.pointer_mut(&num.pointer) {
+                    if let Some(doc) = nested_docs.get_mut(doc_idx)
+                        && let Some(slot) = doc.value.pointer_mut(&num.pointer)
+                    {
                         *slot = Value::String(new_val);
-                        nested_docs[doc_idx].modified = true;
+                        doc.modified = true;
                     }
                 }
             }
@@ -707,7 +716,7 @@ pub fn assess_jsonl(
     // so semantic vetoes can never drop a real credential. Built-in detectors (`RulesOnlyDetector`,
     // `Eg2CpuDetector`) return `Some` from their single rule pass; custom detectors fall back
     // to a parallel secret-only rule pass.
-    let unique_locked: Vec<Vec<Span>> = match maybe_locked {
+    let unique_locked: crate::detector::SpanBatch = match maybe_locked {
         Some(locked) => locked,
         None => compute_locked_secret_spans_parallel(&unique_slices),
     };
@@ -719,10 +728,15 @@ pub fn assess_jsonl(
 
     // Pass 3: Merge locked credential spans with detector output and write back.
     for (leaf, &u_idx) in leaves.iter().zip(&leaf_to_unique) {
-        let det_spans = &unique_detected[u_idx];
-        let lock_spans = &unique_locked[u_idx];
+        let (Some(det_spans), Some(lock_spans), Some(&ctx_text_hit)) = (
+            unique_detected.get(u_idx),
+            unique_locked.get(u_idx),
+            unique_context_text_hit.get(u_idx),
+        ) else {
+            continue;
+        };
         let atif_ptr = leaf.atif_pointer();
-        let may_hit_context = unique_context_text_hit[u_idx] || pointer_has_context_field(atif_ptr);
+        let may_hit_context = ctx_text_hit || pointer_has_context_field(atif_ptr);
 
         if det_spans.is_empty() && lock_spans.is_empty() && leaf.sensitive_key_label.is_none() {
             if !may_hit_context {
@@ -732,21 +746,24 @@ pub fn assess_jsonl(
             if !omit {
                 continue;
             }
-            let redacted = omit_context(
-                &mut omissions,
-                &mut per_record_modifications[leaf.rec_idx],
-                atif_ptr,
-            );
+            let Some(rec_mods) = per_record_modifications.get_mut(leaf.rec_idx) else {
+                continue;
+            };
+            let redacted = omit_context(&mut omissions, rec_mods, atif_ptr);
             match leaf.target {
                 LeafTarget::Record(r_idx) => {
-                    if let Some(slot) = records[r_idx].pointer_mut(&leaf.pointer) {
+                    if let Some(rec) = records.get_mut(r_idx)
+                        && let Some(slot) = rec.pointer_mut(&leaf.pointer)
+                    {
                         *slot = Value::String(redacted);
                     }
                 }
                 LeafTarget::Nested(doc_idx) => {
-                    if let Some(slot) = nested_docs[doc_idx].value.pointer_mut(&leaf.pointer) {
+                    if let Some(doc) = nested_docs.get_mut(doc_idx)
+                        && let Some(slot) = doc.value.pointer_mut(&leaf.pointer)
+                    {
                         *slot = Value::String(redacted);
-                        nested_docs[doc_idx].modified = true;
+                        doc.modified = true;
                     }
                 }
             }
@@ -801,24 +818,27 @@ pub fn assess_jsonl(
         }
 
         let redacted = if omit {
-            omit_context(
-                &mut omissions,
-                &mut per_record_modifications[leaf.rec_idx],
-                atif_ptr,
-            )
+            let Some(rec_mods) = per_record_modifications.get_mut(leaf.rec_idx) else {
+                continue;
+            };
+            omit_context(&mut omissions, rec_mods, atif_ptr)
         } else {
             apply_spans(&leaf.text, &final_spans)
         };
         match leaf.target {
             LeafTarget::Record(r_idx) => {
-                if let Some(slot) = records[r_idx].pointer_mut(&leaf.pointer) {
+                if let Some(rec) = records.get_mut(r_idx)
+                    && let Some(slot) = rec.pointer_mut(&leaf.pointer)
+                {
                     *slot = Value::String(redacted);
                 }
             }
             LeafTarget::Nested(doc_idx) => {
-                if let Some(slot) = nested_docs[doc_idx].value.pointer_mut(&leaf.pointer) {
+                if let Some(doc) = nested_docs.get_mut(doc_idx)
+                    && let Some(slot) = doc.value.pointer_mut(&leaf.pointer)
+                {
                     *slot = Value::String(redacted);
-                    nested_docs[doc_idx].modified = true;
+                    doc.modified = true;
                 }
             }
         }
@@ -826,22 +846,32 @@ pub fn assess_jsonl(
         if omit {
             continue;
         }
+        let Some(rec_mods) = per_record_modifications.get_mut(leaf.rec_idx) else {
+            continue;
+        };
         for span in &final_spans {
-            *omissions
-                .entry(span.label.omission_category().to_owned())
-                .or_insert(0) += 1;
-            let entry = per_record_modifications[leaf.rec_idx]
-                .entry(atif_ptr.to_owned())
-                .or_insert_with(|| FieldModification {
-                    strategy: "masked",
-                    reason: span.label.atif_reason(),
-                    code: span.label.as_code().to_owned(),
-                    count: 0,
-                });
-            entry.count += 1;
-            if span.label.is_secret() {
-                entry.reason = "secret";
-                entry.code = span.label.as_code().to_owned();
+            let cat = span.label.omission_category();
+            if let Some(cnt) = omissions.get_mut(cat) {
+                *cnt += 1;
+            } else {
+                omissions.insert(cat.to_owned(), 1);
+            }
+            if let Some(entry) = rec_mods.get_mut(atif_ptr) {
+                entry.count += 1;
+                if span.label.is_secret() {
+                    entry.reason = "secret";
+                    entry.code = span.label.as_code().to_owned();
+                }
+            } else {
+                rec_mods.insert(
+                    atif_ptr.to_owned(),
+                    FieldModification {
+                        strategy: "masked",
+                        reason: span.label.atif_reason(),
+                        code: span.label.as_code().to_owned(),
+                        count: 1,
+                    },
+                );
             }
         }
     }
@@ -1000,11 +1030,11 @@ fn pointer_has_context_field(pointer: &str) -> bool {
             if b == b'-' || b == b'_' {
                 continue;
             }
-            if len >= buf.len() {
+            let Some(slot) = buf.get_mut(len) else {
                 overflow = true;
                 break;
-            }
-            buf[len] = b.to_ascii_lowercase();
+            };
+            *slot = b.to_ascii_lowercase();
             len += 1;
         }
         if overflow || !(6..=15).contains(&len) {
@@ -1056,30 +1086,29 @@ fn compute_context_text_hits_parallel(unique_slices: &[&str], policy: &Policy) -
     }
 
     let chunk_size = unique_slices.len().div_ceil(workers);
-    let chunks: Vec<Vec<bool>> = std::thread::scope(|scope| {
+    let mut out = vec![false; unique_slices.len()];
+    std::thread::scope(|scope| {
         let handles: Vec<_> = unique_slices
             .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || chunk.iter().map(|s| check_one(s)).collect::<Vec<_>>())
+            .zip(out.chunks_mut(chunk_size))
+            .map(|(chunk, out_chunk)| {
+                scope.spawn(move || {
+                    for (&s, slot) in chunk.iter().zip(out_chunk.iter_mut()) {
+                        *slot = check_one(s);
+                    }
+                })
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|h| match h.join() {
-                Ok(v) => v,
-                Err(payload) => std::panic::resume_unwind(payload),
-            })
-            .collect()
+        for h in handles {
+            if let Err(payload) = h.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
     });
-
-    let mut out = Vec::with_capacity(unique_slices.len());
-    for chunk in chunks {
-        out.extend(chunk);
-    }
     out
 }
 
-fn compute_locked_secret_spans_parallel(unique_slices: &[&str]) -> Vec<Vec<Span>> {
+fn compute_locked_secret_spans_parallel(unique_slices: &[&str]) -> crate::detector::SpanBatch {
     let locked_one = |s: &str| -> Vec<Span> {
         let secrets = trace_rules::secret_rule_spans(s);
         if secrets.is_empty() {
@@ -1100,26 +1129,25 @@ fn compute_locked_secret_spans_parallel(unique_slices: &[&str]) -> Vec<Vec<Span>
     }
 
     let chunk_size = unique_slices.len().div_ceil(workers);
-    let chunks: Vec<Vec<Vec<Span>>> = std::thread::scope(|scope| {
+    let mut out: crate::detector::SpanBatch = vec![Vec::new(); unique_slices.len()];
+    std::thread::scope(|scope| {
         let handles: Vec<_> = unique_slices
             .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || chunk.iter().map(|s| locked_one(s)).collect::<Vec<_>>())
+            .zip(out.chunks_mut(chunk_size))
+            .map(|(chunk, out_chunk)| {
+                scope.spawn(move || {
+                    for (&s, slot) in chunk.iter().zip(out_chunk.iter_mut()) {
+                        *slot = locked_one(s);
+                    }
+                })
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|h| match h.join() {
-                Ok(v) => v,
-                Err(payload) => std::panic::resume_unwind(payload),
-            })
-            .collect()
+        for h in handles {
+            if let Err(payload) = h.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
     });
-
-    let mut out = Vec::with_capacity(unique_slices.len());
-    for chunk in chunks {
-        out.extend(chunk);
-    }
     out
 }
 
@@ -1211,7 +1239,11 @@ fn walk_collect(
                     {
                         *v = Value::String("[OMITTED:ignored_file]".to_owned());
                         mutated = true;
-                        *ctx.omissions.entry("ignored_file".to_owned()).or_insert(0) += 1;
+                        if let Some(cnt) = ctx.omissions.get_mut("ignored_file") {
+                            *cnt += 1;
+                        } else {
+                            ctx.omissions.insert("ignored_file".to_owned(), 1);
+                        }
                         let atif_len = atif_buf.len();
                         push_pointer_token(atif_buf, content_key);
                         let child_atif = atif_buf.clone();
@@ -1509,21 +1541,25 @@ fn media_data_uri_regex() -> &'static Regex {
 
 #[inline]
 fn contains_base64_marker(bytes: &[u8]) -> bool {
-    let m = 8;
-    if bytes.len() < m {
-        return false;
-    }
-    let limit = bytes.len() - m + 1;
-    let mut pos = 0usize;
-    while pos < limit {
-        let Some(rel) = bytes[pos..limit].iter().position(|&b| b == b';') else {
+    const NEEDLE: &[u8] = b";base64,";
+    let mut rest = bytes;
+    while rest.len() >= NEEDLE.len() {
+        let Some(rel) = rest.iter().position(|&b| b == b';') else {
             return false;
         };
-        let hit = pos + rel;
-        if bytes[hit..hit + m].eq_ignore_ascii_case(b";base64,") {
+        let Some(tail) = rest.get(rel..) else {
+            return false;
+        };
+        if tail.len() < NEEDLE.len() {
+            return false;
+        }
+        if tail
+            .get(..NEEDLE.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(NEEDLE))
+        {
             return true;
         }
-        pos = hit + 1;
+        rest = tail.get(1..).unwrap_or_default();
     }
     false
 }
@@ -1539,7 +1575,9 @@ fn omit_media_data_uris(s: &mut String) -> Option<usize> {
     let mut out = String::with_capacity(s.len().min(4096));
     let mut last = 0usize;
     for m in rx.find_iter(s) {
-        out.push_str(&s[last..m.start()]);
+        if let Some(prefix) = s.get(last..m.start()) {
+            out.push_str(prefix);
+        }
         out.push_str("[OMITTED:media_data_uri]");
         last = m.end();
         count += 1;
@@ -1547,7 +1585,9 @@ fn omit_media_data_uris(s: &mut String) -> Option<usize> {
     if count == 0 {
         return None;
     }
-    out.push_str(&s[last..]);
+    if let Some(tail) = s.get(last..) {
+        out.push_str(tail);
+    }
     *s = out;
     Some(count)
 }
@@ -1700,7 +1740,6 @@ fn is_pseudonymized_id_key(key_name: Option<&str>) -> bool {
 
 fn pseudonymize_source_id(salt: &[u8], raw: &str) -> String {
     use sha2::{Digest, Sha256};
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hasher = Sha256::new();
     hasher.update(salt);
     hasher.update(b":");
@@ -1708,9 +1747,9 @@ fn pseudonymize_source_id(salt: &[u8], raw: &str) -> String {
     let digest = hasher.finalize();
     let mut out = String::with_capacity(19);
     out.push_str("id_");
-    for &b in &digest[..8] {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
+    for &b in digest.iter().take(8) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
     }
     out
 }

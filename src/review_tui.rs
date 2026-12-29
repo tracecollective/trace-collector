@@ -507,11 +507,15 @@ impl ReviewSession {
         if visible.is_empty() {
             lines.push("(No events to display.)".to_owned());
         } else {
+            use std::fmt::Write as _;
             for idx in visible {
-                let ev = &self.events[idx];
-                let mut header = format!("[{:03}] {}/{}", ev.index, ev.role, ev.kind);
+                let Some(ev) = self.events.get(idx) else {
+                    continue;
+                };
+                let mut header = String::with_capacity(64);
+                let _ = write!(&mut header, "[{:03}] {}/{}", ev.index, ev.role, ev.kind);
                 if let Some(tool) = &ev.tool_name {
-                    header.push_str(&format!(" ({tool})"));
+                    let _ = write!(&mut header, " ({tool})");
                 }
                 if !ev.amber_warnings.is_empty() {
                     header.push_str(" [AMBER]");
@@ -520,7 +524,10 @@ impl ReviewSession {
                 if self.reveal {
                     lines.extend(ev.reveal_lines());
                 } else {
-                    lines.push(format!("    {}", ev.masked_summary()));
+                    let mut masked = String::with_capacity(80);
+                    masked.push_str("    ");
+                    masked.push_str(&ev.masked_summary());
+                    lines.push(masked);
                 }
             }
         }
@@ -570,7 +577,11 @@ impl ReviewSession {
                         .iter()
                         .any(|l| l.as_code() == code)
                 {
-                    *finding_counts.entry(code.to_owned()).or_default() += 1;
+                    if let Some(count) = finding_counts.get_mut(code) {
+                        *count += 1;
+                    } else {
+                        finding_counts.insert(code.to_owned(), 1);
+                    }
                 }
             }
             "prepared_markers"
@@ -819,6 +830,8 @@ fn load_review_from_envelope_archive(archive_path: &Path) -> Result<ReviewSessio
     let mut archive = tar::Archive::new(&tar_bytes[..]);
     let mut envelope_json: Option<Value> = None;
     let mut primary_raw: Option<String> = None;
+    let mut env_buf = Vec::new();
+    let mut raw_buf = String::new();
 
     for entry_res in archive
         .entries()
@@ -831,17 +844,17 @@ fn load_review_from_envelope_archive(archive_path: &Path) -> Result<ReviewSessio
             .to_string_lossy()
             .into_owned();
         if path_str == "envelope.json" {
-            let mut buf = Vec::new();
+            env_buf.clear();
             entry
-                .read_to_end(&mut buf)
+                .read_to_end(&mut env_buf)
                 .map_err(|e| CollectorError::io(archive_path, e))?;
-            envelope_json = serde_json::from_slice(&buf).ok();
+            envelope_json = serde_json::from_slice(&env_buf).ok();
         } else if path_str == "data/m001-primary.jsonl" {
-            let mut buf = String::new();
+            raw_buf.clear();
             entry
-                .read_to_string(&mut buf)
+                .read_to_string(&mut raw_buf)
                 .map_err(|e| CollectorError::io(archive_path, e))?;
-            primary_raw = Some(buf);
+            primary_raw = Some(std::mem::take(&mut raw_buf));
         }
     }
 

@@ -707,10 +707,9 @@ pub fn search_sessions(
                         let mut scratch = WorkerScratch::new();
                         loop {
                             let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
-                            if idx >= candidates_ref.len() {
+                            let Some((hint_harness, path)) = candidates_ref.get(idx) else {
                                 break;
-                            }
-                            let (hint_harness, path) = &candidates_ref[idx];
+                            };
                             match scan_jsonl_file(
                                 path,
                                 *hint_harness,
@@ -860,10 +859,10 @@ enum FileOutcome {
     PrefilteredOut,
 }
 
-/// Read just enough chunks from `file` into `scratch.file_buf` to locate up to `header_limit`
+/// Read just enough chunks from `reader` into `scratch.file_buf` to locate up to `header_limit`
 /// complete non-empty JSONL lines (or reach EOF). Returns `(header_end_offset, eof_reached)`.
 fn read_header_lines(
-    file: &mut File,
+    reader: &mut BufReader<File>,
     header_limit: usize,
     scratch: &mut WorkerScratch,
 ) -> std::io::Result<(usize, bool)> {
@@ -871,16 +870,17 @@ fn read_header_lines(
     let mut eof_reached = false;
 
     loop {
-        while scratch.header_spans.len() < header_limit && scan_pos < scratch.file_buf.len() {
-            let Some(rel_nl) = scratch.file_buf[scan_pos..]
-                .iter()
-                .position(|&b| b == b'\n')
-            else {
+        while scratch.header_spans.len() < header_limit {
+            let Some(tail) = scratch.file_buf.get(scan_pos..) else {
+                break;
+            };
+            let Some(rel_nl) = tail.iter().position(|&b| b == b'\n') else {
                 break;
             };
             let line_end = scan_pos + rel_nl;
-            let trimmed = trim_ascii_line(&scratch.file_buf[scan_pos..line_end]);
-            if !trimmed.is_empty() {
+            if let Some(raw_line) = scratch.file_buf.get(scan_pos..line_end)
+                && !trim_ascii_line(raw_line).is_empty()
+            {
                 scratch.header_spans.push((scan_pos, line_end));
             }
             scan_pos = line_end + 1;
@@ -890,24 +890,23 @@ fn read_header_lines(
             return Ok((scan_pos, eof_reached));
         }
 
-        let prev_len = scratch.file_buf.len();
-        scratch
-            .file_buf
-            .resize(prev_len + HEADER_READ_CHUNK_BYTES, 0);
-        let n = file.read(&mut scratch.file_buf[prev_len..])?;
-        scratch.file_buf.truncate(prev_len + n);
-        if n == 0 {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
             eof_reached = true;
-            if scan_pos < scratch.file_buf.len() {
+            if let Some(raw_line) = scratch.file_buf.get(scan_pos..)
+                && !raw_line.is_empty()
+            {
                 let line_end = scratch.file_buf.len();
-                let trimmed = trim_ascii_line(&scratch.file_buf[scan_pos..line_end]);
-                if !trimmed.is_empty() {
+                if !trim_ascii_line(raw_line).is_empty() {
                     scratch.header_spans.push((scan_pos, line_end));
                 }
                 scan_pos = line_end;
             }
             return Ok((scan_pos, eof_reached));
         }
+        let n = chunk.len();
+        scratch.file_buf.extend_from_slice(chunk);
+        reader.consume(n);
     }
 }
 
@@ -993,9 +992,10 @@ fn scan_jsonl_file(
         }
     }
 
-    let Ok(mut file) = File::open(path) else {
+    let Ok(file) = File::open(path) else {
         return FileOutcome::SkippedOutsideRoots;
     };
+    let mut reader = BufReader::with_capacity(HEADER_READ_CHUNK_BYTES, file);
 
     scratch.reset();
     let header_limit = if hint_harness == Harness::Antigravity {
@@ -1006,7 +1006,8 @@ fn scan_jsonl_file(
 
     // Step A: Header-only read for fail-closed `--allow-root` verification (never reads the
     // body of an out-of-root file).
-    let Ok((header_end_offset, eof_reached)) = read_header_lines(&mut file, header_limit, scratch)
+    let Ok((header_end_offset, eof_reached)) =
+        read_header_lines(&mut reader, header_limit, scratch)
     else {
         return FileOutcome::SkippedOutsideRoots;
     };
@@ -1019,10 +1020,13 @@ fn scan_jsonl_file(
     let mut counter = SignalCounter::default();
     let mut match_count = 0usize;
     let mut matched_records = 0usize;
-    let mut matched_roles: BTreeMap<String, usize> = BTreeMap::new();
+    let mut matched_roles: BTreeMap<&'static str, usize> = BTreeMap::new();
 
     for &(start, end) in &scratch.header_spans {
-        let line = trim_ascii_line(&scratch.file_buf[start..end]);
+        let Some(raw_line) = scratch.file_buf.get(start..end) else {
+            continue;
+        };
+        let line = trim_ascii_line(raw_line);
         if let Ok(val) = serde_json::from_slice::<Value>(line) {
             for found in crate::redactor::extract_all_workspace_paths(&val) {
                 if !cwds.contains(&found) {
@@ -1070,7 +1074,10 @@ fn scan_jsonl_file(
 
     // Cache the first validated raw `"cwd":"<allowed>"` byte slice for O(1) mid-file drift checks.
     for &(start, end) in &scratch.header_spans {
-        let line = trim_ascii_line(&scratch.file_buf[start..end]);
+        let Some(raw_line) = scratch.file_buf.get(start..end) else {
+            continue;
+        };
+        let line = trim_ascii_line(raw_line);
         if capture_validated_cwd_bytes(line, allow_roots, &mut scratch.cached_cwd_bytes) {
             break;
         }
@@ -1085,7 +1092,7 @@ fn scan_jsonl_file(
 
     // Step B: In-memory hot path (`<= 64 MiB`) using the worker's reusable `file_buf`.
     if eof_reached || size_bytes <= IN_MEMORY_SCAN_LIMIT_BYTES {
-        if !eof_reached && file.read_to_end(&mut scratch.file_buf).is_err() {
+        if !eof_reached && reader.read_to_end(&mut scratch.file_buf).is_err() {
             return FileOutcome::SkippedOutsideRoots;
         }
 
@@ -1131,14 +1138,14 @@ fn scan_jsonl_file(
                         next_q_hit = advance_q_hit(re, buf, end);
                     }
                     LineHitCheck::HitThisLine => {
-                        let line = trim_ascii_line(&buf[start..end]);
+                        let line = trim_ascii_line(buf.get(start..end).unwrap_or_default());
                         let parsed = serde_json::from_slice::<Value>(line).ok();
                         let line_hits = count_non_opaque_matches(line, parsed.as_ref(), re);
                         if line_hits > 0 {
                             match_count += line_hits;
                             matched_records += 1;
                             let role = parsed.as_ref().map_or("other", safe_role_bucket);
-                            *matched_roles.entry(role.to_owned()).or_insert(0) += 1;
+                            *matched_roles.entry(role).or_insert(0) += 1;
                         }
                         next_q_hit = advance_q_hit(re, buf, end);
                     }
@@ -1148,13 +1155,16 @@ fn scan_jsonl_file(
 
         // Scan remaining body lines with O(1) cached `"cwd"` drift check + `next_q_hit` jumping.
         let mut pos = header_end_offset;
-        while pos < buf.len() {
-            let line_end = match buf[pos..].iter().position(|&b| b == b'\n') {
+        while let Some(tail) = buf.get(pos..) {
+            if tail.is_empty() {
+                break;
+            }
+            let line_end = match tail.iter().position(|&b| b == b'\n') {
                 Some(rel) => pos + rel,
                 None => buf.len(),
             };
             let next_pos = (line_end + 1).min(buf.len());
-            let line = trim_ascii_line(&buf[pos..line_end]);
+            let line = trim_ascii_line(buf.get(pos..line_end).unwrap_or_default());
             if line.is_empty() {
                 if let (Some(re), Some(m)) = (&prefilters.query, next_q_hit)
                     && m.start() <= line_end
@@ -1194,7 +1204,7 @@ fn scan_jsonl_file(
                             match_count += line_hits;
                             matched_records += 1;
                             let role = parsed.as_ref().map_or("other", safe_role_bucket);
-                            *matched_roles.entry(role.to_owned()).or_insert(0) += 1;
+                            *matched_roles.entry(role).or_insert(0) += 1;
                         }
                         next_q_hit = advance_q_hit(re, buf, line_end);
                     }
@@ -1222,7 +1232,7 @@ fn scan_jsonl_file(
             && q_matched
         {
             for &(start, end) in &scratch.header_spans {
-                let line = trim_ascii_line(&scratch.file_buf[start..end]);
+                let line = trim_ascii_line(scratch.file_buf.get(start..end).unwrap_or_default());
                 if re.is_match(line) {
                     let parsed = serde_json::from_slice::<Value>(line).ok();
                     let line_hits = count_non_opaque_matches(line, parsed.as_ref(), re);
@@ -1230,17 +1240,16 @@ fn scan_jsonl_file(
                         match_count += line_hits;
                         matched_records += 1;
                         let role = parsed.as_ref().map_or("other", safe_role_bucket);
-                        *matched_roles.entry(role.to_owned()).or_insert(0) += 1;
+                        *matched_roles.entry(role).or_insert(0) += 1;
                     }
                 }
             }
         }
 
         let body_offset = u64::try_from(header_end_offset).unwrap_or(0);
-        if file.seek(SeekFrom::Start(body_offset)).is_err() {
+        if reader.seek(SeekFrom::Start(body_offset)).is_err() {
             return FileOutcome::SkippedOutsideRoots;
         }
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
 
         if !(q_matched && te_matched && sr_matched) {
             let mut chunk = Vec::with_capacity(STREAM_PREFILTER_CHUNK_BYTES + 4096);
@@ -1323,7 +1332,7 @@ fn scan_jsonl_file(
                     match_count += line_hits;
                     matched_records += 1;
                     let role = parsed.as_ref().map_or("other", safe_role_bucket);
-                    *matched_roles.entry(role.to_owned()).or_insert(0) += 1;
+                    *matched_roles.entry(role).or_insert(0) += 1;
                 }
             }
         }
@@ -1346,6 +1355,10 @@ fn scan_jsonl_file(
         .or_else(|| path_conv_id.as_deref().and_then(sanitize_session_id));
 
     let cwd_ignored = allow_roots.is_ignored(&cwd, None);
+    let matched_roles = matched_roles
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
     FileOutcome::Hit(Box::new(SearchHit {
         harness,
         path: path.to_path_buf(),
@@ -1370,7 +1383,10 @@ fn capture_validated_cwd_bytes(line: &[u8], allow_roots: &AllowRoots, out: &mut 
         let Some(colon_pos) = token.iter().position(|&b| b == b':') else {
             continue;
         };
-        let val_slice = trim_ascii_line(&token[colon_pos + 1..]);
+        let Some(after_colon) = token.get(colon_pos + 1..) else {
+            continue;
+        };
+        let val_slice = trim_ascii_line(after_colon);
         if let Ok(decoded) = serde_json::from_slice::<String>(val_slice) {
             let trimmed = decoded.trim();
             if !trimmed.is_empty() {
@@ -1402,7 +1418,11 @@ fn verify_line_allow_roots(
     let mut needs_full_check = has_unicode_escape(line);
     if !needs_full_check {
         for m in workspace_key_re().find_iter(line) {
-            if !cached_cwd_bytes.is_empty() && line[m.start()..].starts_with(cached_cwd_bytes) {
+            if !cached_cwd_bytes.is_empty()
+                && line
+                    .get(m.start()..)
+                    .is_some_and(|rest| rest.starts_with(cached_cwd_bytes))
+            {
                 continue;
             }
             needs_full_check = true;
@@ -1434,7 +1454,8 @@ fn count_non_opaque_matches(line: &[u8], parsed: Option<&Value>, re: &Regex) -> 
     let Some(val) = parsed else {
         return re.find_iter(line).count();
     };
-    if !has_opaque_fields(val, "") {
+    let mut ptr_buf = String::with_capacity(64);
+    if !has_opaque_fields(val, &mut ptr_buf) {
         return re.find_iter(line).count();
     }
     if let Some(masked) = blank_opaque_raw_spans(line) {
@@ -1442,7 +1463,8 @@ fn count_non_opaque_matches(line: &[u8], parsed: Option<&Value>, re: &Regex) -> 
     }
     // Fallback if raw cursor encounters unexpected syntax (should not occur on valid JSON).
     let mut cleaned = val.clone();
-    strip_opaque_fields(&mut cleaned, "");
+    ptr_buf.clear();
+    strip_opaque_fields(&mut cleaned, &mut ptr_buf);
     let Ok(cleaned_bytes) = serde_json::to_vec(&cleaned) else {
         return 0;
     };
@@ -1471,66 +1493,92 @@ fn is_opaque_field_for_search(key: &str, pointer: &str, is_thinking_block: bool)
     false
 }
 
-fn has_opaque_fields(val: &Value, pointer: &str) -> bool {
+fn has_opaque_fields(val: &Value, ptr_buf: &mut String) -> bool {
+    use std::fmt::Write as _;
+
     match val {
         Value::Object(map) => {
             let is_thinking_block = map
                 .get("type")
                 .and_then(Value::as_str)
                 .is_some_and(|t| matches!(t, "thinking" | "reasoning" | "redacted_thinking"));
+            let base_len = ptr_buf.len();
             for (k, v) in map {
-                let child_ptr = format!("{pointer}/{k}");
-                if is_opaque_field_for_search(k, &child_ptr, is_thinking_block)
-                    || has_opaque_fields(v, &child_ptr)
+                ptr_buf.truncate(base_len);
+                ptr_buf.push('/');
+                ptr_buf.push_str(k);
+                if is_opaque_field_for_search(k, ptr_buf, is_thinking_block)
+                    || has_opaque_fields(v, ptr_buf)
                 {
+                    ptr_buf.truncate(base_len);
                     return true;
                 }
             }
+            ptr_buf.truncate(base_len);
             false
         }
-        Value::Array(arr) => arr
-            .iter()
-            .enumerate()
-            .any(|(i, item)| has_opaque_fields(item, &format!("{pointer}/{i}"))),
+        Value::Array(arr) => {
+            let base_len = ptr_buf.len();
+            for (i, item) in arr.iter().enumerate() {
+                ptr_buf.truncate(base_len);
+                let _ = write!(ptr_buf, "/{i}");
+                if has_opaque_fields(item, ptr_buf) {
+                    ptr_buf.truncate(base_len);
+                    return true;
+                }
+            }
+            ptr_buf.truncate(base_len);
+            false
+        }
         _ => false,
     }
 }
 
-fn strip_opaque_fields(val: &mut Value, pointer: &str) -> bool {
+fn strip_opaque_fields(val: &mut Value, ptr_buf: &mut String) -> bool {
+    use std::fmt::Write as _;
+
     match val {
         Value::Object(map) => {
             let is_thinking_block = map
                 .get("type")
                 .and_then(Value::as_str)
                 .is_some_and(|t| matches!(t, "thinking" | "reasoning" | "redacted_thinking"));
-            let to_remove: Vec<String> = map
-                .keys()
-                .filter(|k| {
-                    let child_ptr = format!("{pointer}/{k}");
-                    is_opaque_field_for_search(k, &child_ptr, is_thinking_block)
-                })
-                .cloned()
-                .collect();
+            let base_len = ptr_buf.len();
+            let mut to_remove: Vec<String> = Vec::new();
+            for k in map.keys() {
+                ptr_buf.truncate(base_len);
+                ptr_buf.push('/');
+                ptr_buf.push_str(k);
+                if is_opaque_field_for_search(k, ptr_buf, is_thinking_block) {
+                    to_remove.push(k.clone());
+                }
+            }
             let mut removed_any = !to_remove.is_empty();
             for k in to_remove {
                 map.remove(&k);
             }
             for (k, v) in map.iter_mut() {
-                let child_ptr = format!("{pointer}/{k}");
-                if strip_opaque_fields(v, &child_ptr) {
+                ptr_buf.truncate(base_len);
+                ptr_buf.push('/');
+                ptr_buf.push_str(k);
+                if strip_opaque_fields(v, ptr_buf) {
                     removed_any = true;
                 }
             }
+            ptr_buf.truncate(base_len);
             removed_any
         }
         Value::Array(arr) => {
+            let base_len = ptr_buf.len();
             let mut removed_any = false;
             for (i, item) in arr.iter_mut().enumerate() {
-                let child_ptr = format!("{pointer}/{i}");
-                if strip_opaque_fields(item, &child_ptr) {
+                ptr_buf.truncate(base_len);
+                let _ = write!(ptr_buf, "/{i}");
+                if strip_opaque_fields(item, ptr_buf) {
                     removed_any = true;
                 }
             }
+            ptr_buf.truncate(base_len);
             removed_any
         }
         _ => false,
@@ -1545,7 +1593,8 @@ fn blank_opaque_raw_spans(line: &[u8]) -> Option<Vec<u8>> {
         pos: 0,
     };
     let mut omit_spans: Vec<(usize, usize)> = Vec::new();
-    cursor.collect_opaque_spans("", &mut omit_spans)?;
+    let mut ptr_buf = String::with_capacity(64);
+    cursor.collect_opaque_spans(&mut ptr_buf, &mut omit_spans)?;
     if omit_spans.is_empty() {
         return Some(line.to_vec());
     }
@@ -1553,13 +1602,15 @@ fn blank_opaque_raw_spans(line: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(line.len());
     let mut prev = 0usize;
     for (s, e) in omit_spans {
-        if s > prev {
-            out.extend_from_slice(&line[prev..s]);
+        if s > prev
+            && let Some(slice) = line.get(prev..s)
+        {
+            out.extend_from_slice(slice);
         }
         prev = prev.max(e);
     }
-    if prev < line.len() {
-        out.extend_from_slice(&line[prev..]);
+    if let Some(tail) = line.get(prev..) {
+        out.extend_from_slice(tail);
     }
     Some(out)
 }
@@ -1571,20 +1622,24 @@ struct JsonByteCursor<'a> {
 
 impl<'a> JsonByteCursor<'a> {
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else {
+                break;
+            }
         }
     }
 
     fn scan_string_span(&mut self) -> Option<(usize, usize)> {
         self.skip_ws();
-        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'"' {
+        if self.bytes.get(self.pos) != Some(&b'"') {
             return None;
         }
         let start = self.pos;
         self.pos += 1;
-        while self.pos < self.bytes.len() {
-            match self.bytes[self.pos] {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            match b {
                 b'\\' => {
                     self.pos += 2;
                 }
@@ -1653,8 +1708,7 @@ impl<'a> JsonByteCursor<'a> {
                 }
             }
             _ => {
-                while self.pos < self.bytes.len() {
-                    let c = self.bytes[self.pos];
+                while let Some(&c) = self.bytes.get(self.pos) {
                     if c.is_ascii_whitespace() || matches!(c, b',' | b'}' | b']') {
                         break;
                     }
@@ -1691,9 +1745,11 @@ impl<'a> JsonByteCursor<'a> {
             let Some((vs, ve)) = probe.scan_value_span() else {
                 return false;
             };
-            if let Ok(key) = serde_json::from_slice::<String>(&probe.bytes[ks..ke])
+            if let Some(k_slice) = probe.bytes.get(ks..ke)
+                && let Some(v_slice) = probe.bytes.get(vs..ve)
+                && let Ok(key) = serde_json::from_slice::<String>(k_slice)
                 && key == "type"
-                && let Ok(val) = serde_json::from_slice::<String>(&probe.bytes[vs..ve])
+                && let Ok(val) = serde_json::from_slice::<String>(v_slice)
                 && matches!(val.as_str(), "thinking" | "reasoning" | "redacted_thinking")
             {
                 return true;
@@ -1708,9 +1764,11 @@ impl<'a> JsonByteCursor<'a> {
 
     fn collect_opaque_spans(
         &mut self,
-        pointer: &str,
+        ptr_buf: &mut String,
         omit_spans: &mut Vec<(usize, usize)>,
     ) -> Option<()> {
+        use std::fmt::Write as _;
+
         self.skip_ws();
         let &b = self.bytes.get(self.pos)?;
         match b {
@@ -1722,16 +1780,20 @@ impl<'a> JsonByteCursor<'a> {
                     self.pos += 1;
                     return Some(());
                 }
+                let base_len = ptr_buf.len();
                 loop {
                     let (ks, ke) = self.scan_string_span()?;
-                    let key = serde_json::from_slice::<String>(&self.bytes[ks..ke]).ok()?;
+                    let k_slice = self.bytes.get(ks..ke)?;
+                    let key = serde_json::from_slice::<String>(k_slice).ok()?;
                     self.skip_ws();
                     if self.bytes.get(self.pos) != Some(&b':') {
                         return None;
                     }
                     self.pos += 1;
-                    let child_ptr = format!("{pointer}/{key}");
-                    if is_opaque_field_for_search(&key, &child_ptr, is_thinking) {
+                    ptr_buf.truncate(base_len);
+                    ptr_buf.push('/');
+                    ptr_buf.push_str(&key);
+                    if is_opaque_field_for_search(&key, ptr_buf, is_thinking) {
                         let (vs, ve) = self.scan_value_span()?;
                         if self.bytes.get(vs) == Some(&b'"') && ve >= vs + 2 {
                             // Omit only the interior of `"<ciphertext>"` -> `""`.
@@ -1740,12 +1802,13 @@ impl<'a> JsonByteCursor<'a> {
                             omit_spans.push((vs, ve));
                         }
                     } else {
-                        self.collect_opaque_spans(&child_ptr, omit_spans)?;
+                        self.collect_opaque_spans(ptr_buf, omit_spans)?;
                     }
                     self.skip_ws();
                     match self.bytes.get(self.pos) {
                         Some(&b',') => self.pos += 1,
                         Some(&b'}') => {
+                            ptr_buf.truncate(base_len);
                             self.pos += 1;
                             return Some(());
                         }
@@ -1760,15 +1823,18 @@ impl<'a> JsonByteCursor<'a> {
                     self.pos += 1;
                     return Some(());
                 }
+                let base_len = ptr_buf.len();
                 let mut idx = 0usize;
                 loop {
-                    let child_ptr = format!("{pointer}/{idx}");
-                    self.collect_opaque_spans(&child_ptr, omit_spans)?;
+                    ptr_buf.truncate(base_len);
+                    let _ = write!(ptr_buf, "/{idx}");
+                    self.collect_opaque_spans(ptr_buf, omit_spans)?;
                     idx += 1;
                     self.skip_ws();
                     match self.bytes.get(self.pos) {
                         Some(&b',') => self.pos += 1,
                         Some(&b']') => {
+                            ptr_buf.truncate(base_len);
                             self.pos += 1;
                             return Some(());
                         }
@@ -1924,16 +1990,19 @@ fn classify_extracted_sqlite_session(
     let mut record_count = 0usize;
     let mut match_count = 0usize;
     let mut matched_records = 0usize;
-    let mut matched_roles: BTreeMap<String, usize> = BTreeMap::new();
+    let mut matched_roles: BTreeMap<&'static str, usize> = BTreeMap::new();
 
     let mut pos = 0usize;
-    while pos < bytes.len() {
-        let line_end = match bytes[pos..].iter().position(|&b| b == b'\n') {
+    while let Some(tail) = bytes.get(pos..) {
+        if tail.is_empty() {
+            break;
+        }
+        let line_end = match tail.iter().position(|&b| b == b'\n') {
             Some(rel) => pos + rel,
             None => bytes.len(),
         };
         let next_pos = (line_end + 1).min(bytes.len());
-        let line = trim_ascii_line(&bytes[pos..line_end]);
+        let line = trim_ascii_line(bytes.get(pos..line_end).unwrap_or_default());
         if line.is_empty() {
             if let (Some(re), Some(m)) = (&prefilters.query, next_q_hit)
                 && m.start() <= line_end
@@ -1961,7 +2030,7 @@ fn classify_extracted_sqlite_session(
                         match_count += line_hits;
                         matched_records += 1;
                         let role = parsed.as_ref().map_or("other", safe_role_bucket);
-                        *matched_roles.entry(role.to_owned()).or_insert(0) += 1;
+                        *matched_roles.entry(role).or_insert(0) += 1;
                     }
                     next_q_hit = advance_q_hit(re, bytes, line_end);
                 }
@@ -1981,6 +2050,10 @@ fn classify_extracted_sqlite_session(
         return;
     }
 
+    let matched_roles = matched_roles
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
     batch.hits.push(SearchHit {
         harness: sess.harness,
         path: sess.path.clone(),
@@ -2076,8 +2149,17 @@ fn sanitize_session_id(raw: &str) -> Option<String> {
 
 /// Strip control characters (`\x1b`, `\r`, `\n`, NUL, etc.) before printing paths or IDs
 /// to human terminal tables.
+fn push_sanitized_display_text(s: &str, out: &mut String) {
+    for ch in s.chars().filter(|c| !c.is_control()) {
+        out.push(ch);
+    }
+}
+
+#[cfg(test)]
 fn sanitize_display_text(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+    let mut out = String::with_capacity(s.len());
+    push_sanitized_display_text(s, &mut out);
+    out
 }
 
 /// Strictly map any record's role onto a fixed allowlist of safe labels so untrusted
@@ -2095,22 +2177,8 @@ fn safe_role_bucket(rec: &Value) -> &'static str {
     }
 }
 
-fn trim_ascii_line(mut line: &[u8]) -> &[u8] {
-    while let Some(first) = line.first() {
-        if first.is_ascii_whitespace() {
-            line = &line[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(last) = line.last() {
-        if last.is_ascii_whitespace() {
-            line = &line[..line.len() - 1];
-        } else {
-            break;
-        }
-    }
-    line
+fn trim_ascii_line(line: &[u8]) -> &[u8] {
+    line.trim_ascii()
 }
 
 fn collect_jsonl_no_symlinks(dir: &Path, harness: Harness, out: &mut Vec<(Harness, PathBuf)>) {
@@ -2204,43 +2272,56 @@ pub fn format_search_table(report: &SearchReport) -> String {
         "------------------------------------------------------------------------------------------------\n",
     );
 
+    use std::fmt::Write as _;
+    let mut loc_buf = String::with_capacity(128);
+    let mut err_buf = String::with_capacity(16);
+    let mut path_buf = String::with_capacity(128);
+
     for hit in &report.hits {
-        let safe_path = sanitize_display_text(&hit.path.display().to_string());
-        let loc = match &hit.session_id {
-            Some(sid) => format!("{safe_path} (session={})", sanitize_display_text(sid)),
-            None => safe_path,
-        };
+        path_buf.clear();
+        let _ = write!(&mut path_buf, "{}", hit.path.display());
+        loc_buf.clear();
+        push_sanitized_display_text(&path_buf, &mut loc_buf);
+        if let Some(sid) = &hit.session_id {
+            loc_buf.push_str(" (session=");
+            push_sanitized_display_text(sid, &mut loc_buf);
+            loc_buf.push(')');
+        }
         let origin = hit.signals.origin.unwrap_or("unknown");
-        let errors = if hit.signals.tool_results_with_status == 0 {
-            "-".to_owned()
+        err_buf.clear();
+        if hit.signals.tool_results_with_status == 0 {
+            err_buf.push('-');
         } else {
-            format!(
+            let _ = write!(
+                &mut err_buf,
                 "{}/{}",
                 hit.signals.tool_errors, hit.signals.tool_results_with_status
-            )
-        };
+            );
+        }
         let stop = hit.signals.last_stop_reason.unwrap_or("unknown");
         if has_query {
-            out.push_str(&format!(
-                "{:>7}  {:<12} {:<16} {:>6} {:>6} {:>7}  {:<13}  {loc}\n",
+            let _ = writeln!(
+                &mut out,
+                "{:>7}  {:<12} {:<16} {:>6} {:>6} {:>7}  {:<13}  {loc_buf}",
                 hit.match_count,
                 hit.harness.as_str(),
                 origin,
                 hit.signals.user_turns,
                 hit.signals.tool_calls,
-                errors,
+                err_buf,
                 stop,
-            ));
+            );
         } else {
-            out.push_str(&format!(
-                "{:<12} {:<16} {:>6} {:>6} {:>7}  {:<13}  {loc}\n",
+            let _ = writeln!(
+                &mut out,
+                "{:<12} {:<16} {:>6} {:>6} {:>7}  {:<13}  {loc_buf}",
                 hit.harness.as_str(),
                 origin,
                 hit.signals.user_turns,
                 hit.signals.tool_calls,
-                errors,
+                err_buf,
                 stop,
-            ));
+            );
         }
 
         let last_tool = match hit.signals.last_tool_errored {
@@ -2249,23 +2330,28 @@ pub fn format_search_table(report: &SearchReport) -> String {
             None => "unknown",
         };
         if has_query && !hit.matched_roles.is_empty() {
-            let roles: Vec<String> = hit
-                .matched_roles
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            out.push_str(&format!(
-                "         matched records: {} ({}), last tool: {last_tool}, records: {}, bytes: {}\n",
-                hit.matched_records,
-                roles.join(", "),
-                hit.record_count,
-                hit.size_bytes,
-            ));
-        } else {
-            out.push_str(&format!(
-                "         last tool: {last_tool}, records: {}, bytes: {}\n",
+            let _ = write!(
+                &mut out,
+                "         matched records: {} (",
+                hit.matched_records
+            );
+            for (i, (k, v)) in hit.matched_roles.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(&mut out, "{k}={v}");
+            }
+            let _ = writeln!(
+                &mut out,
+                "), last tool: {last_tool}, records: {}, bytes: {}",
                 hit.record_count, hit.size_bytes,
-            ));
+            );
+        } else {
+            let _ = writeln!(
+                &mut out,
+                "         last tool: {last_tool}, records: {}, bytes: {}",
+                hit.record_count, hit.size_bytes,
+            );
         }
     }
     out

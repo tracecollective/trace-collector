@@ -483,25 +483,25 @@ unsafe fn scan_triggers_avx2(bytes: &[u8]) -> TriggerSummary {
 
 #[inline]
 fn bytes_contains(hay: &[u8], needle: &[u8]) -> bool {
-    let m = needle.len();
-    if m == 0 {
+    let Some(&first) = needle.first() else {
         return true;
-    }
-    if hay.len() < m {
-        return false;
-    }
-    let first = needle[0];
-    let limit = hay.len() - m + 1;
-    let mut pos = 0usize;
-    while pos < limit {
-        let Some(rel) = hay[pos..limit].iter().position(|&b| b == first) else {
+    };
+    let m = needle.len();
+    let mut rest = hay;
+    while rest.len() >= m {
+        let Some(rel) = rest.iter().position(|&b| b == first) else {
             return false;
         };
-        let hit = pos + rel;
-        if &hay[hit..hit + m] == needle {
+        let Some(tail) = rest.get(rel..) else {
+            return false;
+        };
+        if tail.len() < m {
+            return false;
+        }
+        if tail.starts_with(needle) {
             return true;
         }
-        pos = hit + 1;
+        rest = tail.get(1..).unwrap_or_default();
     }
     false
 }
@@ -509,29 +509,29 @@ fn bytes_contains(hay: &[u8], needle: &[u8]) -> bool {
 /// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be ASCII lowercase).
 #[inline]
 fn contains_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
-    let m = needle_lower.len();
-    if m == 0 {
+    let Some(&first_lo) = needle_lower.first() else {
         return true;
-    }
-    if hay.len() < m {
-        return false;
-    }
-    let first_lo = needle_lower[0];
+    };
+    let m = needle_lower.len();
     let first_hi = first_lo.to_ascii_uppercase();
-    let limit = hay.len() - m + 1;
-    let mut pos = 0usize;
-    while pos < limit {
-        let Some(rel) = hay[pos..limit]
-            .iter()
-            .position(|&b| b == first_lo || b == first_hi)
-        else {
+    let mut rest = hay;
+    while rest.len() >= m {
+        let Some(rel) = rest.iter().position(|&b| b == first_lo || b == first_hi) else {
             return false;
         };
-        let hit = pos + rel;
-        if hay[hit..hit + m].eq_ignore_ascii_case(needle_lower) {
+        let Some(tail) = rest.get(rel..) else {
+            return false;
+        };
+        if tail.len() < m {
+            return false;
+        }
+        if tail
+            .get(..m)
+            .is_some_and(|w| w.eq_ignore_ascii_case(needle_lower))
+        {
             return true;
         }
-        pos = hit + 1;
+        rest = tail.get(1..).unwrap_or_default();
     }
     false
 }
@@ -693,7 +693,10 @@ where
         }
         let prefix_start = m.start().saturating_sub(48);
         let prefix_start = floor_char_boundary(text, prefix_start);
-        if r.data_uri_prefix.is_match(&text[prefix_start..m.start()]) {
+        if text
+            .get(prefix_start..m.start())
+            .is_some_and(|prefix| r.data_uri_prefix.is_match(prefix))
+        {
             continue;
         }
         if m.as_str().len() > 8192 {
@@ -900,15 +903,10 @@ where
     if has_uri_sep && has_at && trig.colon_count >= 2 && len >= 8 {
         if len >= 9 {
             for m in r.conn.find_iter(text) {
-                let mut e = m.end();
-                while e > m.start()
-                    && text[m.start()..e]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '}'))
-                {
-                    e -= 1;
-                }
+                let trimmed = m
+                    .as_str()
+                    .trim_end_matches(['.', ',', ';', ':', ')', ']', '}']);
+                let e = m.start() + trimmed.len();
                 out.push(Span::secret(m.start(), e, SpanLabel::SecretConnection));
             }
         }
@@ -989,15 +987,10 @@ where
         && (has_uri_sep || (trig.colon_count >= 2 && contains_ascii_ci(bytes, b"jdbc:")))
     {
         for m in r.db_uri.find_iter(text) {
-            let mut e = m.end();
-            while e > m.start()
-                && text[m.start()..e]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '}'))
-            {
-                e -= 1;
-            }
+            let trimmed = m
+                .as_str()
+                .trim_end_matches(['.', ',', ';', ':', ')', ']', '}']);
+            let e = m.start() + trimmed.len();
             out.push(Span::secret(m.start(), e, SpanLabel::SecretConnection));
         }
     }
@@ -1286,8 +1279,8 @@ fn is_obvious_code_identifier(trimmed: &str, text: &str, start: usize, end: usiz
     {
         let bytes = trimmed.as_bytes();
         let mut humps = 1usize;
-        for w in bytes.windows(2) {
-            if w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase() {
+        for (&prev, &curr) in bytes.iter().zip(bytes.iter().skip(1)) {
+            if prev.is_ascii_lowercase() && curr.is_ascii_uppercase() {
                 humps += 1;
             }
         }
@@ -1691,15 +1684,10 @@ mod tests {
             }
         }
         for m in r.db_uri.find_iter(text) {
-            let mut e = m.end();
-            while e > m.start()
-                && text[m.start()..e]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '}'))
-            {
-                e -= 1;
-            }
+            let trimmed = m
+                .as_str()
+                .trim_end_matches(['.', ',', ';', ':', ')', ']', '}']);
+            let e = m.start() + trimmed.len();
             out.push(Span::secret(m.start(), e, SpanLabel::SecretConnection));
         }
         for m in r.jwt.find_iter(text) {

@@ -8,7 +8,10 @@ use std::fs;
 use std::io::IsTerminal;
 use std::process::ExitCode as StdExitCode;
 use std::sync::Arc;
-use trace_collector::cli::{Cli, Command, TraceInput, WorkspaceCommand};
+use trace_collector::cli::{
+    AssessArgs, Cli, Command, DiscoverArgs, PrepareArgs, SearchArgs, SubmitArgs, TraceInput,
+    WorkspaceCommand,
+};
 use trace_collector::detector::{Eg2CpuDetector, resolve_model_dir};
 use trace_collector::discover::{DiscoverOptions, discover_sessions, format_discovery_table};
 use trace_collector::doctor::{format_human_table, run_doctor};
@@ -171,17 +174,18 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             println!("{}", serde_json::to_string_pretty(&caps)?);
             Ok(ExitCode::Success)
         }
-        Command::Discover {
-            allow_roots,
-            claude_dir,
-            codex_dir,
-            pi_dir,
-            hermes_db,
-            antigravity_dir,
-            opencode_db,
-            signals,
-            json,
-        } => {
+        Command::Discover(args) => {
+            let DiscoverArgs {
+                allow_roots,
+                claude_dir,
+                codex_dir,
+                pi_dir,
+                hermes_db,
+                antigravity_dir,
+                opencode_db,
+                signals,
+                json,
+            } = *args;
             let roots = AllowRoots::try_new(&allow_roots)?;
             let mut opts = DiscoverOptions::with_defaults(
                 claude_dir,
@@ -200,30 +204,31 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             }
             Ok(ExitCode::Success)
         }
-        Command::Search {
-            query,
-            query_flag,
-            allow_roots,
-            regex,
-            ignore_case,
-            harnesses,
-            origins,
-            coding_only,
-            has_tool_errors,
-            ended_on_tool_error,
-            stop_reasons,
-            min_user_turns,
-            since,
-            limit,
-            sort,
-            claude_dir,
-            codex_dir,
-            pi_dir,
-            hermes_db,
-            antigravity_dir,
-            opencode_db,
-            json,
-        } => {
+        Command::Search(args) => {
+            let SearchArgs {
+                query,
+                query_flag,
+                allow_roots,
+                regex,
+                ignore_case,
+                harnesses,
+                origins,
+                coding_only,
+                has_tool_errors,
+                ended_on_tool_error,
+                stop_reasons,
+                min_user_turns,
+                since,
+                limit,
+                sort,
+                claude_dir,
+                codex_dir,
+                pi_dir,
+                hermes_db,
+                antigravity_dir,
+                opencode_db,
+                json,
+            } = *args;
             let roots = AllowRoots::try_new(&allow_roots)?;
             let since_unix_secs = match since.as_deref() {
                 Some(spec) => Some(parse_since_now(spec)?),
@@ -261,7 +266,8 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             }
             Ok(ExitCode::Success)
         }
-        Command::Assess { input, json } => {
+        Command::Assess(args) => {
+            let AssessArgs { input, json } = *args;
             // No source-controlled diagnostics on an agent's preflight channel.
             match assess_source(&input, None) {
                 Ok((_, _, report)) => print_assessment(&report, json),
@@ -269,15 +275,16 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                 Err(err) => Err(err),
             }
         }
-        Command::Prepare {
-            input,
-            keep_reviewed,
-            out,
-            workspace,
-            credential_profile,
-            atif,
-            json,
-        } => {
+        Command::Prepare(args) => {
+            let PrepareArgs {
+                input,
+                keep_reviewed,
+                out,
+                workspace,
+                credential_profile,
+                atif,
+                json,
+            } = *args;
             let (roots, trace, assessment) = match assess_source(&input, keep_reviewed.as_deref()) {
                 Ok(v) => v,
                 Err(err) if json => return Ok(print_json_error(&err)),
@@ -406,29 +413,30 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             }
             Ok(ExitCode::Success)
         }
-        Command::Submit {
-            envelope,
-            targets,
-            experimental_tc_server,
-            dry_run,
-            credential_profile,
-            workspace,
-            tc_server,
-            tc_token_file,
-            allow_tc_upload,
-            tc_pipeline_manifest,
-            hf_target,
-            hf_hub_origin,
-            hf_token_file,
-            hf_use_env_token,
-            allow_hf_upload,
-            hf_visibility,
-            allow_public_hf,
-            hf_create_pr,
-            hf_revision,
-            hf_derivative_format,
-            json,
-        } => {
+        Command::Submit(args) => {
+            let SubmitArgs {
+                envelope,
+                targets,
+                experimental_tc_server,
+                dry_run,
+                credential_profile,
+                workspace,
+                tc_server,
+                tc_token_file,
+                allow_tc_upload,
+                tc_pipeline_manifest,
+                hf_target,
+                hf_hub_origin,
+                hf_token_file,
+                hf_use_env_token,
+                allow_hf_upload,
+                hf_visibility,
+                allow_public_hf,
+                hf_create_pr,
+                hf_revision,
+                hf_derivative_format,
+                json,
+            } = *args;
             let (run_tc, run_hf) = TargetSelection::resolve(&targets);
             if run_tc && !experimental_tc_server {
                 return Err(CollectorError::InvalidInput {

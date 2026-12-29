@@ -111,266 +111,19 @@ pub enum Command {
     },
 
     /// Metadata-only discovery of Claude Code, Codex, Pi, Hermes SQLite, Antigravity, and OpenCode SQLite sessions strictly inside --allow-root.
-    Discover {
-        /// Allowed project root directory (repeatable; strictly enforced).
-        #[arg(long = "allow-root", required = true)]
-        allow_roots: Vec<PathBuf>,
-
-        /// Override Claude Code projects directory (default: ~/.claude/projects).
-        #[arg(long)]
-        claude_dir: Option<PathBuf>,
-
-        /// Override Codex sessions directory (default: ~/.codex/sessions).
-        #[arg(long)]
-        codex_dir: Option<PathBuf>,
-
-        /// Override Pi sessions directory (default: ~/.pi/agent/sessions).
-        #[arg(long)]
-        pi_dir: Option<PathBuf>,
-
-        /// Override Hermes SQLite database path (default: ~/.hermes/state.db).
-        #[arg(long)]
-        hermes_db: Option<PathBuf>,
-
-        /// Override Antigravity brain directory (default: ~/.gemini/antigravity-cli/brain).
-        #[arg(long)]
-        antigravity_dir: Option<PathBuf>,
-
-        /// Override OpenCode SQLite database path (default: ~/.local/share/opencode/opencode.db).
-        #[arg(long)]
-        opencode_db: Option<PathBuf>,
-
-        /// Also show who started each session, its user turns, tool calls, tool errors and last
-        /// stop reason. Reads every record of the allowed sessions; prints facts, never text.
-        #[arg(long)]
-        signals: bool,
-
-        /// Emit machine-readable JSON to stdout.
-        #[arg(long)]
-        json: bool,
-    },
+    Discover(Box<DiscoverArgs>),
 
     /// Stateless, zero-DB, privacy-first search across allowed sessions (prints metadata, counts, and signals — never raw trace text).
-    Search {
-        /// Optional query text to match (literal substring by default; pass --regex for regex; omit to filter by signals/metadata only).
-        #[arg(value_name = "QUERY", conflicts_with = "query_flag")]
-        query: Option<String>,
-
-        /// Optional query text (alternative to positional QUERY; useful when query starts with `-`).
-        #[arg(
-            short = 'q',
-            long = "query",
-            value_name = "TEXT",
-            allow_hyphen_values = true
-        )]
-        query_flag: Option<String>,
-
-        /// Allowed project root directory (repeatable; strictly enforced).
-        #[arg(long = "allow-root", required = true)]
-        allow_roots: Vec<PathBuf>,
-
-        /// Interpret QUERY as a Rust regular expression instead of a literal substring.
-        #[arg(long)]
-        regex: bool,
-
-        /// Case-insensitive matching (default is case-sensitive).
-        #[arg(short = 'i', long)]
-        ignore_case: bool,
-
-        /// Filter to one or more harnesses (`claude-code`, `codex`, `pi`, `hermes`, `antigravity`, `opencode`).
-        #[arg(long = "harness", value_enum, value_delimiter = ',')]
-        harnesses: Vec<HarnessFilter>,
-
-        /// Filter by session origin (`main`, `subagent`, `automatic_review`, `unknown`, `all`).
-        #[arg(long = "origin", value_enum, value_delimiter = ',')]
-        origins: Vec<OriginFilter>,
-
-        /// Exclude `automatic_review` sessions (shorthand for coding sessions only).
-        #[arg(long)]
-        coding_only: bool,
-
-        /// Only include sessions with at least one recorded tool error (`tool_errors > 0`).
-        #[arg(long)]
-        has_tool_errors: bool,
-
-        /// Only include sessions whose last tool result reported failure (`last_tool_errored == true`).
-        #[arg(long)]
-        ended_on_tool_error: bool,
-
-        /// Filter by last recognized ATIF v2.0 stop reason (`completed`, `tools`, `max_tokens`, `context_limit`, `refused`, `cancelled`, `timed_out`, `errored`).
-        #[arg(long = "stop-reason", value_enum, value_delimiter = ',')]
-        stop_reasons: Vec<StopReasonFilter>,
-
-        /// Only include sessions with at least N human user turns.
-        #[arg(long, value_name = "N")]
-        min_user_turns: Option<usize>,
-
-        /// Only include sessions modified since `<N>m|h|d|w` or UTC date `YYYY-MM-DD`.
-        #[arg(long, value_name = "SPEC")]
-        since: Option<String>,
-
-        /// Return at most N ranked sessions.
-        #[arg(long, value_name = "N")]
-        limit: Option<usize>,
-
-        /// Result sort order (`auto`, `matches`, `recent`, `errors`).
-        #[arg(long, value_enum, default_value_t = SearchSort::Auto)]
-        sort: SearchSort,
-
-        /// Override Claude Code projects directory (default: ~/.claude/projects).
-        #[arg(long)]
-        claude_dir: Option<PathBuf>,
-
-        /// Override Codex sessions directory (default: ~/.codex/sessions).
-        #[arg(long)]
-        codex_dir: Option<PathBuf>,
-
-        /// Override Pi sessions directory (default: ~/.pi/agent/sessions).
-        #[arg(long)]
-        pi_dir: Option<PathBuf>,
-
-        /// Override Hermes SQLite database path (default: ~/.hermes/state.db).
-        #[arg(long)]
-        hermes_db: Option<PathBuf>,
-
-        /// Override Antigravity brain directory (default: ~/.gemini/antigravity-cli/brain).
-        #[arg(long)]
-        antigravity_dir: Option<PathBuf>,
-
-        /// Override OpenCode SQLite database path (default: ~/.local/share/opencode/opencode.db).
-        #[arg(long)]
-        opencode_db: Option<PathBuf>,
-
-        /// Emit machine-readable JSON (`search-results/v1`) to stdout.
-        #[arg(long)]
-        json: bool,
-    },
+    Search(Box<SearchArgs>),
 
     /// Preflight a single session locally. No trace text, artifact, upload or final scan.
-    Assess {
-        #[command(flatten)]
-        input: TraceInput,
-        /// Emit a bounded privacy-assessment/v1 summary for agents.
-        #[arg(long)]
-        json: bool,
-    },
+    Assess(Box<AssessArgs>),
 
     /// Redact, verify with mandatory Gitleaks (+ optional standard TruffleHog), and package into envelope-v1 (.tc.tar.zst).
-    Prepare {
-        #[command(flatten)]
-        input: TraceInput,
-
-        /// Keep only the optional warnings from this exact assessment after explicit donor review.
-        #[arg(long, value_name = "REVIEW_ID")]
-        keep_reviewed: Option<String>,
-
-        /// Destination directory for atomic artifact materialization.
-        #[arg(long)]
-        out: PathBuf,
-
-        /// Optional local workspace directory to record incremental session state (`workspace-state/v1`).
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-
-        /// Credential scanning profile (`core` = mandatory Gitleaks; `standard` = Gitleaks + pinned TruffleHog).
-        #[arg(long, value_enum, default_value_t = CredentialProfile::Core)]
-        credential_profile: CredentialProfile,
-
-        /// Also emit an ATIF v2.0 `.atif.jsonl` derivative with `modified_fields` metadata.
-        #[arg(long)]
-        atif: bool,
-
-        /// Emit machine-readable JSON summary to stdout.
-        #[arg(long)]
-        json: bool,
-    },
+    Prepare(Box<PrepareArgs>),
 
     /// Deliver a frozen envelope-v1 (.tc.tar.zst) to Hugging Face (or an experimental Trace Collective server).
-    Submit {
-        /// Path to the frozen `.tc.tar.zst` envelope-v1 archive.
-        #[arg(long)]
-        envelope: PathBuf,
-
-        /// Destination(s): `hf` (default, live today), or `tc` / `both` (requires `--experimental-tc-server`).
-        #[arg(long = "target", value_enum, default_values_t = vec![TargetSelection::Hf])]
-        targets: Vec<TargetSelection>,
-
-        /// Opt in to targeting a local or staging Trace Collective server (`--target tc` / `both`; hosted archive coming soon).
-        #[arg(long, env = "TC_ENABLE_HOSTED_TARGET")]
-        experimental_tc_server: bool,
-
-        /// Validate envelope + mandatory Gitleaks and print exact outgoing summary without uploading or reading credentials.
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Credential scanning profile (`core` = mandatory Gitleaks; `standard` = Gitleaks + pinned TruffleHog).
-        #[arg(long, value_enum, default_value_t = CredentialProfile::Core)]
-        credential_profile: CredentialProfile,
-
-        /// Local workspace directory for mode-0600 upload resume state and `deliveries.json`.
-        #[arg(long, default_value = DEFAULT_WORKSPACE)]
-        workspace: PathBuf,
-
-        /// Trace Collective server origin (used when targeting `tc` or `both`).
-        #[arg(long, default_value = DEFAULT_TC_SERVER_ORIGIN)]
-        tc_server: String,
-
-        /// Path to private mode-0600 Trace Collective contributor bearer token file.
-        #[arg(long)]
-        tc_token_file: Option<PathBuf>,
-
-        /// Explicit consent to upload to Trace Collective (required for live TC upload).
-        #[arg(long)]
-        allow_tc_upload: bool,
-
-        /// Optional private `tc-client-pipeline-manifest/1` JSON sidecar (sent ONLY to TC, never to HF).
-        #[arg(long)]
-        tc_pipeline_manifest: Option<PathBuf>,
-
-        /// Hugging Face target URI (`hf://buckets/<owner>/<bucket>[/<prefix>]` or `hf://datasets/<owner>/<repo>[/<prefix>]`).
-        #[arg(long)]
-        hf_target: Option<String>,
-
-        /// Hugging Face Hub API origin override.
-        #[arg(long, default_value = DEFAULT_HF_HUB_ORIGIN)]
-        hf_hub_origin: String,
-
-        /// Path to private mode-0600 Hugging Face token file (never falls back to env unless `--hf-use-env-token` is passed).
-        #[arg(long)]
-        hf_token_file: Option<PathBuf>,
-
-        /// Explicitly opt in to reading `HF_TOKEN` from environment instead of `--hf-token-file`.
-        #[arg(long)]
-        hf_use_env_token: bool,
-
-        /// Explicit consent to upload to Hugging Face (required for live HF upload).
-        #[arg(long)]
-        allow_hf_upload: bool,
-
-        /// Visibility when creating a new HF bucket or dataset (defaults to `private`).
-        #[arg(long, value_enum, default_value_t = HfVisibility::Private)]
-        hf_visibility: HfVisibility,
-
-        /// Explicit consent required to upload to or create a public HF bucket/dataset.
-        #[arg(long)]
-        allow_public_hf: bool,
-
-        /// Open a Pull Request instead of committing directly on HF Datasets.
-        #[arg(long)]
-        hf_create_pr: bool,
-
-        /// Target Git revision for HF Datasets commits.
-        #[arg(long, default_value = DEFAULT_HF_REVISION)]
-        hf_revision: String,
-
-        /// Derivative format for non-native HF harnesses (`auto`, `sts`, or `pi`).
-        #[arg(long, value_enum, default_value_t = HfDerivativeFormat::Auto)]
-        hf_derivative_format: HfDerivativeFormat,
-
-        /// Emit machine-readable JSON summary to stdout.
-        #[arg(long)]
-        json: bool,
-    },
+    Submit(Box<SubmitArgs>),
 
     /// Inspect, search (prepared bytes only), and curate sessions in a local workspace.
     Workspace {
@@ -395,6 +148,273 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Arguments for `trace-collector discover`.
+#[derive(Debug, clap::Args)]
+pub struct DiscoverArgs {
+    /// Allowed project root directory (repeatable; strictly enforced).
+    #[arg(long = "allow-root", required = true)]
+    pub allow_roots: Vec<PathBuf>,
+
+    /// Override Claude Code projects directory (default: ~/.claude/projects).
+    #[arg(long)]
+    pub claude_dir: Option<PathBuf>,
+
+    /// Override Codex sessions directory (default: ~/.codex/sessions).
+    #[arg(long)]
+    pub codex_dir: Option<PathBuf>,
+
+    /// Override Pi sessions directory (default: ~/.pi/agent/sessions).
+    #[arg(long)]
+    pub pi_dir: Option<PathBuf>,
+
+    /// Override Hermes SQLite database path (default: ~/.hermes/state.db).
+    #[arg(long)]
+    pub hermes_db: Option<PathBuf>,
+
+    /// Override Antigravity brain directory (default: ~/.gemini/antigravity-cli/brain).
+    #[arg(long)]
+    pub antigravity_dir: Option<PathBuf>,
+
+    /// Override OpenCode SQLite database path (default: ~/.local/share/opencode/opencode.db).
+    #[arg(long)]
+    pub opencode_db: Option<PathBuf>,
+
+    /// Also show who started each session, its user turns, tool calls, tool errors and last
+    /// stop reason. Reads every record of the allowed sessions; prints facts, never text.
+    #[arg(long)]
+    pub signals: bool,
+
+    /// Emit machine-readable JSON to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `trace-collector search`.
+#[derive(Debug, clap::Args)]
+pub struct SearchArgs {
+    /// Optional query text to match (literal substring by default; pass --regex for regex; omit to filter by signals/metadata only).
+    #[arg(value_name = "QUERY", conflicts_with = "query_flag")]
+    pub query: Option<String>,
+
+    /// Optional query text (alternative to positional QUERY; useful when query starts with `-`).
+    #[arg(
+        short = 'q',
+        long = "query",
+        value_name = "TEXT",
+        allow_hyphen_values = true
+    )]
+    pub query_flag: Option<String>,
+
+    /// Allowed project root directory (repeatable; strictly enforced).
+    #[arg(long = "allow-root", required = true)]
+    pub allow_roots: Vec<PathBuf>,
+
+    /// Interpret QUERY as a Rust regular expression instead of a literal substring.
+    #[arg(long)]
+    pub regex: bool,
+
+    /// Case-insensitive matching (default is case-sensitive).
+    #[arg(short = 'i', long)]
+    pub ignore_case: bool,
+
+    /// Filter to one or more harnesses (`claude-code`, `codex`, `pi`, `hermes`, `antigravity`, `opencode`).
+    #[arg(long = "harness", value_enum, value_delimiter = ',')]
+    pub harnesses: Vec<HarnessFilter>,
+
+    /// Filter by session origin (`main`, `subagent`, `automatic_review`, `unknown`, `all`).
+    #[arg(long = "origin", value_enum, value_delimiter = ',')]
+    pub origins: Vec<OriginFilter>,
+
+    /// Exclude `automatic_review` sessions (shorthand for coding sessions only).
+    #[arg(long)]
+    pub coding_only: bool,
+
+    /// Only include sessions with at least one recorded tool error (`tool_errors > 0`).
+    #[arg(long)]
+    pub has_tool_errors: bool,
+
+    /// Only include sessions whose last tool result reported failure (`last_tool_errored == true`).
+    #[arg(long)]
+    pub ended_on_tool_error: bool,
+
+    /// Filter by last recognized ATIF v2.0 stop reason (`completed`, `tools`, `max_tokens`, `context_limit`, `refused`, `cancelled`, `timed_out`, `errored`).
+    #[arg(long = "stop-reason", value_enum, value_delimiter = ',')]
+    pub stop_reasons: Vec<StopReasonFilter>,
+
+    /// Only include sessions with at least N human user turns.
+    #[arg(long, value_name = "N")]
+    pub min_user_turns: Option<usize>,
+
+    /// Only include sessions modified since `<N>m|h|d|w` or UTC date `YYYY-MM-DD`.
+    #[arg(long, value_name = "SPEC")]
+    pub since: Option<String>,
+
+    /// Return at most N ranked sessions.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+
+    /// Result sort order (`auto`, `matches`, `recent`, `errors`).
+    #[arg(long, value_enum, default_value_t = SearchSort::Auto)]
+    pub sort: SearchSort,
+
+    /// Override Claude Code projects directory (default: ~/.claude/projects).
+    #[arg(long)]
+    pub claude_dir: Option<PathBuf>,
+
+    /// Override Codex sessions directory (default: ~/.codex/sessions).
+    #[arg(long)]
+    pub codex_dir: Option<PathBuf>,
+
+    /// Override Pi sessions directory (default: ~/.pi/agent/sessions).
+    #[arg(long)]
+    pub pi_dir: Option<PathBuf>,
+
+    /// Override Hermes SQLite database path (default: ~/.hermes/state.db).
+    #[arg(long)]
+    pub hermes_db: Option<PathBuf>,
+
+    /// Override Antigravity brain directory (default: ~/.gemini/antigravity-cli/brain).
+    #[arg(long)]
+    pub antigravity_dir: Option<PathBuf>,
+
+    /// Override OpenCode SQLite database path (default: ~/.local/share/opencode/opencode.db).
+    #[arg(long)]
+    pub opencode_db: Option<PathBuf>,
+
+    /// Emit machine-readable JSON (`search-results/v1`) to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `trace-collector assess`.
+#[derive(Debug, clap::Args)]
+pub struct AssessArgs {
+    #[command(flatten)]
+    pub input: TraceInput,
+    /// Emit a bounded privacy-assessment/v1 summary for agents.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `trace-collector prepare`.
+#[derive(Debug, clap::Args)]
+pub struct PrepareArgs {
+    #[command(flatten)]
+    pub input: TraceInput,
+
+    /// Keep only the optional warnings from this exact assessment after explicit donor review.
+    #[arg(long, value_name = "REVIEW_ID")]
+    pub keep_reviewed: Option<String>,
+
+    /// Destination directory for atomic artifact materialization.
+    #[arg(long)]
+    pub out: PathBuf,
+
+    /// Optional local workspace directory to record incremental session state (`workspace-state/v1`).
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+
+    /// Credential scanning profile (`core` = mandatory Gitleaks; `standard` = Gitleaks + pinned TruffleHog).
+    #[arg(long, value_enum, default_value_t = CredentialProfile::Core)]
+    pub credential_profile: CredentialProfile,
+
+    /// Also emit an ATIF v2.0 `.atif.jsonl` derivative with `modified_fields` metadata.
+    #[arg(long)]
+    pub atif: bool,
+
+    /// Emit machine-readable JSON summary to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `trace-collector submit`.
+#[derive(Debug, clap::Args)]
+pub struct SubmitArgs {
+    /// Path to the frozen `.tc.tar.zst` envelope-v1 archive.
+    #[arg(long)]
+    pub envelope: PathBuf,
+
+    /// Destination(s): `hf` (default, live today), or `tc` / `both` (requires `--experimental-tc-server`).
+    #[arg(long = "target", value_enum, default_values_t = vec![TargetSelection::Hf])]
+    pub targets: Vec<TargetSelection>,
+
+    /// Opt in to targeting a local or staging Trace Collective server (`--target tc` / `both`; hosted archive coming soon).
+    #[arg(long, env = "TC_ENABLE_HOSTED_TARGET")]
+    pub experimental_tc_server: bool,
+
+    /// Validate envelope + mandatory Gitleaks and print exact outgoing summary without uploading or reading credentials.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Credential scanning profile (`core` = mandatory Gitleaks; `standard` = Gitleaks + pinned TruffleHog).
+    #[arg(long, value_enum, default_value_t = CredentialProfile::Core)]
+    pub credential_profile: CredentialProfile,
+
+    /// Local workspace directory for mode-0600 upload resume state and `deliveries.json`.
+    #[arg(long, default_value = DEFAULT_WORKSPACE)]
+    pub workspace: PathBuf,
+
+    /// Trace Collective server origin (used when targeting `tc` or `both`).
+    #[arg(long, default_value = DEFAULT_TC_SERVER_ORIGIN)]
+    pub tc_server: String,
+
+    /// Path to private mode-0600 Trace Collective contributor bearer token file.
+    #[arg(long)]
+    pub tc_token_file: Option<PathBuf>,
+
+    /// Explicit consent to upload to Trace Collective (required for live TC upload).
+    #[arg(long)]
+    pub allow_tc_upload: bool,
+
+    /// Optional private `tc-client-pipeline-manifest/1` JSON sidecar (sent ONLY to TC, never to HF).
+    #[arg(long)]
+    pub tc_pipeline_manifest: Option<PathBuf>,
+
+    /// Hugging Face target URI (`hf://buckets/<owner>/<bucket>[/<prefix>]` or `hf://datasets/<owner>/<repo>[/<prefix>]`).
+    #[arg(long)]
+    pub hf_target: Option<String>,
+
+    /// Hugging Face Hub API origin override.
+    #[arg(long, default_value = DEFAULT_HF_HUB_ORIGIN)]
+    pub hf_hub_origin: String,
+
+    /// Path to private mode-0600 Hugging Face token file (never falls back to env unless `--hf-use-env-token` is passed).
+    #[arg(long)]
+    pub hf_token_file: Option<PathBuf>,
+
+    /// Explicitly opt in to reading `HF_TOKEN` from environment instead of `--hf-token-file`.
+    #[arg(long)]
+    pub hf_use_env_token: bool,
+
+    /// Explicit consent to upload to Hugging Face (required for live HF upload).
+    #[arg(long)]
+    pub allow_hf_upload: bool,
+
+    /// Visibility when creating a new HF bucket or dataset (defaults to `private`).
+    #[arg(long, value_enum, default_value_t = HfVisibility::Private)]
+    pub hf_visibility: HfVisibility,
+
+    /// Explicit consent required to upload to or create a public HF bucket/dataset.
+    #[arg(long)]
+    pub allow_public_hf: bool,
+
+    /// Open a Pull Request instead of committing directly on HF Datasets.
+    #[arg(long)]
+    pub hf_create_pr: bool,
+
+    /// Target Git revision for HF Datasets commits.
+    #[arg(long, default_value = DEFAULT_HF_REVISION)]
+    pub hf_revision: String,
+
+    /// Derivative format for non-native HF harnesses (`auto`, `sts`, or `pi`).
+    #[arg(long, value_enum, default_value_t = HfDerivativeFormat::Auto)]
+    pub hf_derivative_format: HfDerivativeFormat,
+
+    /// Emit machine-readable JSON summary to stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Subcommands under `trace-collector workspace`.

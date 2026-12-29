@@ -838,7 +838,16 @@ async fn upload_tier2b_multipart(
         let part_idx = part.part_number - 1;
         let offset = part_idx as u64 * part_size;
         let len = (envelope.compressed_bytes - offset).min(part_size);
-        let expected_sha = part_sha256s[part_idx].clone();
+        let Some(expected_sha) = part_sha256s.get(part_idx) else {
+            return Err(CollectorError::Network {
+                code: "tc_tier2b_invalid_part_number",
+                message: format!(
+                    "server returned out-of-range part_number {} (total_parts = {total_parts})",
+                    part.part_number
+                ),
+                hint: "inspect Trace Collective server upload init response".to_owned(),
+            });
+        };
 
         // Critical R2 invariant (TC-SPEC-002 §2.1): UploadPart MUST sign Content-Length
         // + x-amz-content-sha256 and MUST NEVER send x-amz-checksum-sha256 (R2 501)
@@ -855,12 +864,12 @@ async fn upload_tier2b_multipart(
         }
 
         let mut headers = sanitize_presigned_headers(&part.required_headers)?;
-        headers
-            .entry("Content-Length".to_owned())
-            .or_insert_with(|| len.to_string());
-        headers
-            .entry("x-amz-content-sha256".to_owned())
-            .or_insert_with(|| expected_sha.clone());
+        if !headers.contains_key("Content-Length") {
+            headers.insert("Content-Length".to_owned(), len.to_string());
+        }
+        if !headers.contains_key("x-amz-content-sha256") {
+            headers.insert("x-amz-content-sha256".to_owned(), expected_sha.clone());
+        }
 
         let req = HttpRequest {
             method: HttpMethod::Put,
@@ -880,6 +889,7 @@ async fn upload_tier2b_multipart(
         let cfg_clone = config.clone();
         let part_number = part.part_number;
 
+        let expected_sha = expected_sha.clone();
         join_set.spawn(async move {
             let _permit = sem_clone.acquire_owned().await.map_err(|_| {
                 (
@@ -1137,25 +1147,27 @@ fn ensure_status_in(
 }
 
 fn compute_part_sha256s(path: &Path, part_size: u64) -> Result<Vec<String>, CollectorError> {
-    let mut file = File::open(path).map_err(|e| CollectorError::io(path, e))?;
+    use std::io::{BufRead as _, BufReader};
+
+    let file = File::open(path).map_err(|e| CollectorError::io(path, e))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut hashes = Vec::new();
-    let mut buf = vec![0u8; 64 * 1024];
 
     loop {
-        let mut remaining = part_size;
+        let mut part_reader = (&mut reader).take(part_size);
         let mut hasher = Sha256::new();
         let mut read_any = false;
-        while remaining > 0 {
-            let to_read = (remaining as usize).min(buf.len());
-            let n = file
-                .read(&mut buf[..to_read])
+        loop {
+            let chunk = part_reader
+                .fill_buf()
                 .map_err(|e| CollectorError::io(path, e))?;
-            if n == 0 {
+            if chunk.is_empty() {
                 break;
             }
             read_any = true;
-            hasher.update(&buf[..n]);
-            remaining -= n as u64;
+            hasher.update(chunk);
+            let consumed = chunk.len();
+            part_reader.consume(consumed);
         }
         if !read_any {
             break;
@@ -1173,17 +1185,19 @@ fn compute_part_sha256s(path: &Path, part_size: u64) -> Result<Vec<String>, Coll
 }
 
 fn sha256_file_base64(path: &Path) -> Result<String, CollectorError> {
-    let mut file = File::open(path).map_err(|e| CollectorError::io(path, e))?;
+    use std::io::{BufRead as _, BufReader};
+
+    let file = File::open(path).map_err(|e| CollectorError::io(path, e))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| CollectorError::io(path, e))?;
-        if n == 0 {
+        let chunk = reader.fill_buf().map_err(|e| CollectorError::io(path, e))?;
+        if chunk.is_empty() {
             break;
         }
-        hasher.update(&buf[..n]);
+        hasher.update(chunk);
+        let consumed = chunk.len();
+        reader.consume(consumed);
     }
     Ok(BASE64_STANDARD.encode(hasher.finalize()))
 }

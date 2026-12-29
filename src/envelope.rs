@@ -172,14 +172,18 @@ pub fn package_envelope_v1(
     let (primary_len, primary_sha) = {
         let file =
             File::create(&primary_stage).map_err(|e| CollectorError::io(&primary_stage, e))?;
-        let mut writer = HashingWriter::new(BufWriter::with_capacity(STREAM_BUF_CAPACITY, file));
+        let mut buf_writer =
+            BufWriter::with_capacity(STREAM_BUF_CAPACITY, HashingWriter::new(file));
         for rec in &trace.records {
-            serde_json::to_writer(&mut writer, rec)?;
-            writer
+            serde_json::to_writer(&mut buf_writer, rec)?;
+            buf_writer
                 .write_all(b"\n")
                 .map_err(|e| CollectorError::io(&primary_stage, e))?;
         }
-        let (_buf_writer, len, sha) = writer
+        let hashing_writer = buf_writer
+            .into_inner()
+            .map_err(|e| CollectorError::io(&primary_stage, e.into_error()))?;
+        let (_file, len, sha) = hashing_writer
             .finish_digest()
             .map_err(|e| CollectorError::io(&primary_stage, e))?;
         (len, sha)
@@ -239,11 +243,11 @@ pub fn package_envelope_v1(
     }
 
     // 3. Build BagIt-compatible manifest-sha256.txt (sorted by POSIX path).
-    let mut manifest_txt = String::new();
+    let mut manifest_txt = String::with_capacity(data_entries.len() * 96);
     let mut uncompressed_total = 0u64;
     for (rel, (_staged_path, len, sha)) in &data_entries {
         uncompressed_total += *len;
-        manifest_txt.push_str(&format!("{sha}  {rel}\n"));
+        let _ = writeln!(&mut manifest_txt, "{sha}  {rel}");
     }
     let manifest_txt_bytes = manifest_txt.into_bytes();
     let manifest_txt_stage = stage_root.join("manifest-sha256.txt");
@@ -407,19 +411,21 @@ pub fn inspect_envelope_archive(
         .window_log_max(ZSTD_WINDOW_LOG)
         .map_err(|e| CollectorError::io(archive_path, e))?;
 
+    let mut reader = BufReader::with_capacity(64 * 1024, decoder);
     let mut tar_bytes = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
     loop {
-        let n = decoder
-            .read(&mut chunk)
+        use std::io::BufRead as _;
+        let chunk = reader
+            .fill_buf()
             .map_err(|e| CollectorError::InvalidInput {
                 message: format!("failed to decompress zstd archive: {e}"),
                 hint: "ensure the file is a valid zstd -3 --long=27 `.tc.tar.zst` archive"
                     .to_owned(),
             })?;
-        if n == 0 {
+        if chunk.is_empty() {
             break;
         }
+        let n = chunk.len();
         let next_total = tar_bytes.len() as u64 + n as u64;
         if next_total > MAX_UNCOMPRESSED_BYTES {
             return Err(CollectorError::SafetyBlock {
@@ -441,7 +447,8 @@ pub fn inspect_envelope_archive(
                 hint: "refusing to process suspected decompression bomb".to_owned(),
             });
         }
-        tar_bytes.extend_from_slice(&chunk[..n]);
+        tar_bytes.extend_from_slice(chunk);
+        reader.consume(n);
     }
 
     let mut archive = tar::Archive::new(tar_bytes.as_slice());
@@ -453,6 +460,7 @@ pub fn inspect_envelope_archive(
             hint: "pass a valid `.tc.tar.zst` archive produced by `prepare`".to_owned(),
         })?;
 
+    let mut entry_buf = Vec::new();
     for entry_res in tar_entries {
         let mut entry = entry_res.map_err(|e| CollectorError::InvalidInput {
             message: format!("corrupt tar entry in envelope: {e}"),
@@ -481,11 +489,14 @@ pub fn inspect_envelope_archive(
                 hint: "envelope-v1 allows only envelope.json, manifest-sha256.txt, and data/(derivatives/)?mNNN-*.json(l)".to_owned(),
             });
         }
-        let mut buf = Vec::new();
+        entry_buf.clear();
         entry
-            .read_to_end(&mut buf)
+            .read_to_end(&mut entry_buf)
             .map_err(|e| CollectorError::io(archive_path, e))?;
-        if entries.insert(rel_path.clone(), buf).is_some() {
+        if entries
+            .insert(rel_path.clone(), std::mem::take(&mut entry_buf))
+            .is_some()
+        {
             return Err(CollectorError::InvalidInput {
                 message: format!("duplicate tar entry `{rel_path}` in envelope"),
                 hint: "re-run `prepare` to produce a valid envelope".to_owned(),
@@ -597,9 +608,11 @@ pub fn inspect_envelope_archive(
         }
         fs::write(&dest, bytes).map_err(|e| CollectorError::io(&dest, e))?;
     }
+    let mut meta_name = String::with_capacity(48);
     for (idx, (label, content)) in extra_metadata_files.iter().enumerate() {
-        let safe_name = format!("__outbound_meta_{idx}_{label}.txt");
-        let dest = scan_stage.path().join(safe_name);
+        meta_name.clear();
+        let _ = write!(&mut meta_name, "__outbound_meta_{idx}_{label}.txt");
+        let dest = scan_stage.path().join(&meta_name);
         fs::write(&dest, content.as_bytes()).map_err(|e| CollectorError::io(&dest, e))?;
     }
 

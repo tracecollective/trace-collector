@@ -458,25 +458,36 @@ pub fn format_discovery_table(report: &DiscoveryReport) -> String {
     out.push_str(
         "--------------------------------------------------------------------------------\n",
     );
+    use std::fmt::Write as _;
+    let mut loc_buf = String::with_capacity(128);
+    let mut err_buf = String::with_capacity(24);
     for s in &report.sessions {
-        let loc = match &s.session_id {
-            Some(sid) => format!("{} (session={sid})", s.path.display()),
-            None => s.path.display().to_string(),
-        };
-        out.push_str(&format!(
-            "{:<13} {:>7}   {:>8}   {loc}\n",
+        loc_buf.clear();
+        let _ = write!(&mut loc_buf, "{}", s.path.display());
+        if let Some(sid) = &s.session_id {
+            let _ = write!(&mut loc_buf, " (session={sid})");
+        }
+        let _ = writeln!(
+            &mut out,
+            "{:<13} {:>7}   {:>8}   {loc_buf}",
             s.harness.as_str(),
             s.record_count,
             s.size_bytes,
-        ));
+        );
         if let Some(x) = &s.signals {
-            let errors = if x.tool_results_with_status == 0 {
-                "unknown".to_owned()
+            err_buf.clear();
+            if x.tool_results_with_status == 0 {
+                err_buf.push_str("unknown");
             } else {
-                format!("{} of {}", x.tool_errors, x.tool_results_with_status)
-            };
-            out.push_str(&format!(
-                "              origin {}, user turns {}, tool calls {}, tool errors {errors}, last tool {}, last stop {}\n",
+                let _ = write!(
+                    &mut err_buf,
+                    "{} of {}",
+                    x.tool_errors, x.tool_results_with_status
+                );
+            }
+            let _ = writeln!(
+                &mut out,
+                "              origin {}, user turns {}, tool calls {}, tool errors {err_buf}, last tool {}, last stop {}",
                 x.origin.unwrap_or("unknown"),
                 x.user_turns,
                 x.tool_calls,
@@ -486,7 +497,7 @@ pub fn format_discovery_table(report: &DiscoveryReport) -> String {
                     None => "unknown",
                 },
                 x.last_stop_reason.unwrap_or("unknown"),
-            ));
+            );
         }
     }
     out

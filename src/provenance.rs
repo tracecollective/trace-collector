@@ -327,21 +327,14 @@ pub fn is_non_local_or_invalid_uri(path: &Path) -> bool {
 }
 
 fn percent_decode_utf8_no_nul(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = hex_nibble(bytes[i + 1])?;
-            let lo = hex_nibble(bytes[i + 2])?;
-            i += 3;
+    let mut out = Vec::with_capacity(input.len());
+    let mut iter = input.bytes();
+    while let Some(raw) = iter.next() {
+        let b = if raw == b'%' {
+            let hi = hex_nibble(iter.next()?)?;
+            let lo = hex_nibble(iter.next()?)?;
             (hi << 4) | lo
         } else {
-            let raw = bytes[i];
-            i += 1;
             raw
         };
         if b == 0 {

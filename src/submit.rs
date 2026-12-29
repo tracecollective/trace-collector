@@ -533,21 +533,24 @@ pub fn format_submit_human(report: &SubmitReport) -> String {
                     hf.requested_visibility,
                     hf.files.len(),
                 ));
+                use std::fmt::Write as _;
                 for f in &hf.files {
-                    out.push_str(&format!(
-                        "    - {} ({}, {} bytes, sniff {} lines/{} bytes) -> {}\n",
+                    let _ = writeln!(
+                        &mut out,
+                        "    - {} ({}, {} bytes, sniff {} lines/{} bytes) -> {}",
                         f.remote_path,
                         f.strategy,
                         f.byte_len,
                         f.sniff_lines_checked,
                         f.sniff_bytes_checked,
                         f.viewer_url
-                    ));
+                    );
                 }
             }
             out
         }
         SubmitReport::Live(live) => {
+            use std::fmt::Write as _;
             let header = if live.partial_success {
                 "PARTIAL SUCCESS (exit 2) — retry only the failed target"
             } else if live.exit_code == 0 {
@@ -560,10 +563,11 @@ pub fn format_submit_human(report: &SubmitReport) -> String {
                 live.envelope_id
             );
             for o in &live.outcomes {
-                out.push_str(&format!(
-                    "  [{}] {:?} ({}) — {}\n",
+                let _ = writeln!(
+                    &mut out,
+                    "  [{}] {:?} ({}) — {}",
                     o.target, o.state, o.target_key, o.detail
-                ));
+                );
             }
             out
         }

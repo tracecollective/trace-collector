@@ -240,13 +240,17 @@ pub fn render_atif_v2_jsonl(
                     if !redactions.is_empty() {
                         out_mods.insert("text", AtifFieldMod { redactions });
                     }
-                    let action = &mut steps[step_idx].actions[act_idx];
-                    action.output.push(AtifOutputPart::Text {
-                        text: tr.text.clone(),
-                        modified_fields: out_mods,
-                    });
-                    // One action can have several results; any failure marks it.
-                    action.errored = action.errored.max(tr.errored);
+                    if let Some(action) = steps
+                        .get_mut(step_idx)
+                        .and_then(|s| s.actions.get_mut(act_idx))
+                    {
+                        action.output.push(AtifOutputPart::Text {
+                            text: tr.text.clone(),
+                            modified_fields: out_mods,
+                        });
+                        // One action can have several results; any failure marks it.
+                        action.errored = action.errored.max(tr.errored);
+                    }
                 } else {
                     all_linked = false;
                     unlinked_tool_errors += usize::from(tr.errored == Some(true));
@@ -537,6 +541,31 @@ fn sanitize_model_name(raw: &str) -> Option<String> {
 /// Aggregate redaction metadata ONLY when the visible rendered text actually
 /// contains a `[REDACTED:` or `[OMITTED:` marker and the modification pointer
 /// belongs to a content/payload field (never for metadata-only edits).
+fn canonical_tc_code(code: &str) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    match code {
+        "PERSON" => Cow::Borrowed("tc:person"),
+        "ADDRESS" => Cow::Borrowed("tc:address"),
+        "GOV_ID" => Cow::Borrowed("tc:gov_id"),
+        "EMAIL" => Cow::Borrowed("tc:email"),
+        "FINANCIAL" => Cow::Borrowed("tc:financial"),
+        "PHONE" => Cow::Borrowed("tc:phone"),
+        "SENSITIVE" => Cow::Borrowed("tc:sensitive"),
+        "DATE_OF_BIRTH" => Cow::Borrowed("tc:date_of_birth"),
+        "IP_ADDRESS" => Cow::Borrowed("tc:ip_address"),
+        "SECRET_TOKEN" => Cow::Borrowed("tc:secret_token"),
+        "SECRET_PASSWORD" => Cow::Borrowed("tc:secret_password"),
+        "SECRET_CONNECTION" => Cow::Borrowed("tc:secret_connection"),
+        "SECRET_PRIVATE_KEY" => Cow::Borrowed("tc:secret_private_key"),
+        "IGNORED_FILE" => Cow::Borrowed("tc:ignored_file"),
+        "OPAQUE_CIPHERTEXT" => Cow::Borrowed("tc:opaque_ciphertext"),
+        "MEDIA_DATA_URI" => Cow::Borrowed("tc:media_data_uri"),
+        "WORKSPACE_PATH" => Cow::Borrowed("tc:workspace_path"),
+        "PRIVACY_CONTEXT" => Cow::Borrowed("tc:privacy_context"),
+        other => Cow::Owned(format!("tc:{}", other.to_ascii_lowercase())),
+    }
+}
+
 fn aggregate_visible_text_redactions(
     mods: &BTreeMap<String, FieldModification>,
     visible_text: &str,
@@ -546,12 +575,13 @@ fn aggregate_visible_text_redactions(
     {
         return Vec::new();
     }
-    let mut counts: BTreeMap<(&'static str, &'static str, String), usize> = BTreeMap::new();
+    let mut counts: BTreeMap<(&'static str, &'static str, std::borrow::Cow<'static, str>), usize> =
+        BTreeMap::new();
     for (ptr, m) in mods {
         if m.count == 0 || !is_visible_content_pointer(ptr) {
             continue;
         }
-        let code = format!("tc:{}", m.code.to_ascii_lowercase());
+        let code = canonical_tc_code(&m.code);
         *counts.entry((m.strategy, m.reason, code)).or_insert(0) += m.count;
     }
     counts
@@ -559,7 +589,7 @@ fn aggregate_visible_text_redactions(
         .map(|((strategy, reason, code), count)| AtifRedactionInfo {
             strategy,
             reason,
-            code,
+            code: code.into_owned(),
             count,
         })
         .collect()
@@ -588,13 +618,17 @@ fn is_visible_content_pointer(ptr: &str) -> bool {
         "/tool_result",
     ]
     .iter()
-    .any(|prefix| ptr == *prefix || ptr.starts_with(&format!("{prefix}/")))
+    .any(|prefix| {
+        ptr.strip_prefix(*prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
 }
 
 fn extract_non_tool_result_text(rec: &Value) -> Option<String> {
+    let mut parts = Vec::new();
     for ptr in ["/message/content", "/content"] {
         if let Some(arr) = rec.pointer(ptr).and_then(Value::as_array) {
-            let mut parts = Vec::new();
+            parts.clear();
             for item in arr {
                 if item.get("type").and_then(Value::as_str) == Some("tool_result") {
                     continue;
@@ -678,6 +712,7 @@ pub(crate) fn extract_tool_results(rec: &Value) -> Vec<ExtractedToolResult> {
         return out;
     }
     // 3. Claude Code `tool_result` blocks inside `/message/content` or `/content`
+    let mut parts = Vec::new();
     for ptr in ["/message/content", "/content"] {
         if let Some(arr) = rec.pointer(ptr).and_then(Value::as_array) {
             for item in arr {
@@ -687,7 +722,7 @@ pub(crate) fn extract_tool_results(rec: &Value) -> Vec<ExtractedToolResult> {
                         .or_else(|| item.get("call_id"))
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    let mut parts = Vec::new();
+                    parts.clear();
                     if let Some(c) = item.get("content") {
                         match c {
                             Value::Array(sub) => {
@@ -814,6 +849,7 @@ fn extract_preview_text(rec: &Value) -> Option<String> {
 
     // 2. Structured array-of-blocks fields (Codex response_item message.content / reasoning.summary,
     //    Anthropic/Claude Code & Pi message.content blocks, OpenCode data.content / parts, etc.)
+    let mut parts = Vec::new();
     for ptr in [
         "/payload/content",
         "/payload/summary",
@@ -824,7 +860,7 @@ fn extract_preview_text(rec: &Value) -> Option<String> {
         "/content",
     ] {
         if let Some(arr) = rec.pointer(ptr).and_then(Value::as_array) {
-            let mut parts = Vec::new();
+            parts.clear();
             for item in arr {
                 extract_block_text(item, &mut parts);
             }
@@ -842,7 +878,7 @@ fn extract_preview_text(rec: &Value) -> Option<String> {
         "/data/tool_calls",
     ] {
         if let Some(val) = rec.pointer(ptr) {
-            let mut parts = Vec::new();
+            parts.clear();
             extract_tool_calls_text(val, &mut parts);
             if !parts.is_empty() {
                 return Some(parts.join("\n"));

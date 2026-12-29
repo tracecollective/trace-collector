@@ -485,6 +485,7 @@ pub fn plan_hf_upload(
     let scan_stage =
         tempfile::tempdir().map_err(|e| CollectorError::io(&envelope.archive_path, e))?;
 
+    let mut stage_name = String::with_capacity(32);
     for member in eligible_members {
         let (bytes, strategy, lossless, disclosed_losses, disclosure_note, sniff_format) =
             render_member_for_hf(member, &envelope.envelope_id, config.derivative_format)?;
@@ -500,9 +501,10 @@ pub fn plan_hf_upload(
                 .viewer_url(&config.hub_origin, &remote_path, &config.revision);
         let digest = sha256_hex(&bytes);
 
-        let stage_file = scan_stage
-            .path()
-            .join(format!("{}.jsonl", member.member_id));
+        stage_name.clear();
+        stage_name.push_str(&member.member_id);
+        stage_name.push_str(".jsonl");
+        let stage_file = scan_stage.path().join(&stage_name);
         fs::write(&stage_file, &bytes).map_err(|e| CollectorError::io(&stage_file, e))?;
 
         planned_files.push(HfPlannedFile {

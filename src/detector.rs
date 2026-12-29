@@ -6,13 +6,20 @@ use crate::error::CollectorError;
 use crate::trace_rules;
 use eg2cpu::{FastTokenizer, Model, TokenHead};
 use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
+use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Sliding-window parameters matching `nekomimi-llc/egemma-pii-secrets/redact.py`.
 const SEQ_LEN: usize = 512;
 const STRIDE: usize = 128;
 /// Optimal concurrent workspaces on multi-core CPUs when `EG2_MAX_IN_FLIGHT` is unset.
 const BATCH_CHUNK_SIZE: usize = 6;
+/// Bounded in-memory framed 512/128 window prediction cache limits (exact token-ID keys).
+const MAX_WINDOW_CACHE_ENTRIES: usize = 4096;
+const MAX_WINDOW_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 type TokenWindow = (Vec<u32>, Vec<(usize, usize)>);
 
@@ -226,7 +233,7 @@ impl PiiDetector for RulesOnlyDetector {
         "deterministic-rules-only"
     }
 
-    fn detect_batch(&self, texts: &[&str]) -> Result<Vec<Vec<Span>>, CollectorError> {
+    fn detect_batch(&self, texts: &[&str]) -> Result<SpanBatch, CollectorError> {
         let workers = Self::worker_count(texts.len());
         if workers <= 1 {
             return Ok(texts
@@ -236,33 +243,26 @@ impl PiiDetector for RulesOnlyDetector {
         }
 
         let chunk_size = texts.len().div_ceil(workers);
-        let chunks: Vec<Vec<Vec<Span>>> = std::thread::scope(|scope| {
+        let mut out: SpanBatch = vec![Vec::new(); texts.len()];
+        std::thread::scope(|scope| {
             let handles: Vec<_> = texts
                 .chunks(chunk_size)
-                .map(|chunk| {
+                .zip(out.chunks_mut(chunk_size))
+                .map(|(text_chunk, out_chunk)| {
                     scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|t| {
-                                merge_spans(trace_rules::apply_veto(trace_rules::rule_spans(t), t))
-                            })
-                            .collect::<Vec<_>>()
+                        for (&t, slot) in text_chunk.iter().zip(out_chunk.iter_mut()) {
+                            *slot =
+                                merge_spans(trace_rules::apply_veto(trace_rules::rule_spans(t), t));
+                        }
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| match h.join() {
-                    Ok(v) => v,
-                    Err(payload) => std::panic::resume_unwind(payload),
-                })
-                .collect()
+            for h in handles {
+                if let Err(payload) = h.join() {
+                    std::panic::resume_unwind(payload);
+                }
+            }
         });
-
-        let mut out = Vec::with_capacity(texts.len());
-        for chunk in chunks {
-            out.extend(chunk);
-        }
         Ok(out)
     }
 
@@ -290,37 +290,33 @@ impl PiiDetector for RulesOnlyDetector {
         }
 
         let chunk_size = texts.len().div_ceil(workers);
-        let chunks: Vec<(SpanBatch, SpanBatch)> = std::thread::scope(|scope| {
+        let mut detected: SpanBatch = vec![Vec::new(); texts.len()];
+        let mut locked: SpanBatch = vec![Vec::new(); texts.len()];
+        std::thread::scope(|scope| {
             let handles: Vec<_> = texts
                 .chunks(chunk_size)
-                .map(|chunk| {
+                .zip(detected.chunks_mut(chunk_size))
+                .zip(locked.chunks_mut(chunk_size))
+                .map(|((text_chunk, det_chunk), lck_chunk)| {
                     scope.spawn(move || {
-                        let mut det = Vec::with_capacity(chunk.len());
-                        let mut lck = Vec::with_capacity(chunk.len());
-                        for &t in chunk {
+                        for ((&t, d_slot), l_slot) in text_chunk
+                            .iter()
+                            .zip(det_chunk.iter_mut())
+                            .zip(lck_chunk.iter_mut())
+                        {
                             let (d, l) = process_one(t);
-                            det.push(d);
-                            lck.push(l);
+                            *d_slot = d;
+                            *l_slot = l;
                         }
-                        (det, lck)
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| match h.join() {
-                    Ok(v) => v,
-                    Err(payload) => std::panic::resume_unwind(payload),
-                })
-                .collect()
+            for h in handles {
+                if let Err(payload) = h.join() {
+                    std::panic::resume_unwind(payload);
+                }
+            }
         });
-
-        let mut detected = Vec::with_capacity(texts.len());
-        let mut locked = Vec::with_capacity(texts.len());
-        for (d_chunk, l_chunk) in chunks {
-            detected.extend(d_chunk);
-            locked.extend(l_chunk);
-        }
         Ok((detected, Some(locked)))
     }
 }
@@ -328,6 +324,76 @@ impl PiiDetector for RulesOnlyDetector {
 enum TokenizerBackend {
     Fast(FastTokenizer),
     Hf(Box<tokenizers::Tokenizer>),
+}
+
+/// Bounded in-memory cache of BIO tag predictions keyed by the exact complete,
+/// framed 512/128 token-ID window (`[BOS, ..., EOS]`).
+///
+/// Keying by exact token-ID slice equality (never a lossy hash alone, and never
+/// byte offsets or decoded spans) guarantees 100% bit-for-bit identical BIO tags
+/// to uncached `eg2cpu` inference while avoiding redundant forward passes across
+/// window groups, multi-turn prefixes, base64 inner scans, and repeated calls.
+struct WindowPredictionCache {
+    entries: HashMap<Arc<[u32]>, Arc<[u32]>>,
+    order: VecDeque<Arc<[u32]>>,
+    bytes_used: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl WindowPredictionCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes_used: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn entry_bytes(ids_len: usize, tags_len: usize) -> usize {
+        ids_len
+            .saturating_add(tags_len)
+            .saturating_mul(std::mem::size_of::<u32>())
+    }
+
+    fn get(&self, ids: &[u32]) -> Option<Arc<[u32]>> {
+        self.entries.get(ids).map(Arc::clone)
+    }
+
+    fn insert_slice(&mut self, ids: &[u32], tags: &[u32]) {
+        if self.max_entries == 0 || self.entries.contains_key(ids) {
+            return;
+        }
+        self.insert(ids, Arc::from(tags));
+    }
+
+    fn insert(&mut self, ids: &[u32], tags: Arc<[u32]>) {
+        if self.max_entries == 0 || self.entries.contains_key(ids) {
+            return;
+        }
+        let cost = Self::entry_bytes(ids.len(), tags.len());
+        if cost > self.max_bytes {
+            return;
+        }
+        while self.entries.len() >= self.max_entries
+            || self.bytes_used.saturating_add(cost) > self.max_bytes
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.bytes_used = self
+                    .bytes_used
+                    .saturating_sub(Self::entry_bytes(oldest.len(), evicted.len()));
+            }
+        }
+        let key: Arc<[u32]> = Arc::from(ids);
+        self.entries.insert(Arc::clone(&key), tags);
+        self.order.push_back(key);
+        self.bytes_used = self.bytes_used.saturating_add(cost);
+    }
 }
 
 /// Native in-process `eg2cpu` INT8-G64 detector (`nekomimi-llc/egemma-pii-secrets`)
@@ -338,6 +404,7 @@ pub struct Eg2CpuDetector {
     tokenizer: TokenizerBackend,
     model_dir: PathBuf,
     verified_model_digest: String,
+    window_cache: Mutex<WindowPredictionCache>,
 }
 
 impl std::fmt::Debug for Eg2CpuDetector {
@@ -482,6 +549,10 @@ impl Eg2CpuDetector {
             tokenizer,
             model_dir: model_dir.to_path_buf(),
             verified_model_digest,
+            window_cache: Mutex::new(WindowPredictionCache::new(
+                MAX_WINDOW_CACHE_ENTRIES,
+                MAX_WINDOW_CACHE_BYTES,
+            )),
         })
     }
 
@@ -507,28 +578,36 @@ impl Eg2CpuDetector {
         };
         let mut out = Vec::new();
         for (ids, offsets) in wins {
-            let tags = self.model.classify_tokens(&ids, &self.head);
-            out.extend(decode_bio_spans(&tags, &offsets, text));
+            let cached = self
+                .window_cache
+                .lock()
+                .ok()
+                .and_then(|cache| cache.get(&ids));
+            if let Some(tags) = cached {
+                out.extend(decode_bio_spans(&tags, &offsets, text));
+            } else {
+                let computed = self.model.classify_tokens(&ids, &self.head);
+                out.extend(decode_bio_spans(&computed, &offsets, text));
+                if let Ok(mut cache) = self.window_cache.lock() {
+                    cache.insert_slice(&ids, &computed);
+                }
+            }
         }
         out
     }
 
-    fn model_spans_batch(&self, texts: &[&str]) -> Result<Vec<Vec<Span>>, CollectorError> {
-        let mut windows: Vec<WindowRef> = Vec::new();
+    fn model_spans_batch(&self, texts: &[&str]) -> Result<SpanBatch, CollectorError> {
+        let mut windows = FlatWindows::default();
         for (text_idx, &text) in texts.iter().enumerate() {
             if text.trim().is_empty() {
                 continue;
             }
             for (ids, offsets) in self.encode_windows(text)? {
-                windows.push(WindowRef {
-                    text_idx,
-                    ids,
-                    offsets,
-                });
+                windows.push(text_idx, &ids, &offsets);
             }
         }
 
-        let mut per_text: Vec<Vec<Span>> = vec![Vec::new(); texts.len()];
+        let mut per_text: SpanBatch = vec![Vec::new(); texts.len()];
         if windows.is_empty() {
             return Ok(per_text);
         }
@@ -538,64 +617,214 @@ impl Eg2CpuDetector {
         } else {
             BATCH_CHUNK_SIZE
         };
-        for group in windows.chunks(WINDOW_GROUP_SIZE) {
-            classify_windows(group, texts, &mut per_text, batch_size, |batch| {
-                self.model.classify_tokens_batch(batch, &self.head)
-            })?;
+        for group in windows.metas.chunks(WINDOW_GROUP_SIZE) {
+            classify_windows(
+                group,
+                &windows.ids,
+                &windows.offsets,
+                texts,
+                &mut per_text,
+                batch_size,
+                Some(&self.window_cache),
+                |batch, out| {
+                    let rows = self.model.classify_tokens_batch(batch, &self.head);
+                    for row in rows {
+                        out.push(&row);
+                    }
+                },
+            )?;
         }
         Ok(per_text)
     }
 }
 
-// Bound temporary predictions to at most 4096 * 512 u32 tags (8 MiB).
+// Bound temporary per-group scratch to at most 4096 windows.
 const WINDOW_GROUP_SIZE: usize = 4096;
 
-struct WindowRef {
+#[derive(Clone, Copy)]
+struct WindowMeta {
     text_idx: usize,
-    ids: Vec<u32>,
-    offsets: Vec<(usize, usize)>,
+    start: usize,
+    len: usize,
 }
 
-// Within one detector call the classifier sees only the complete, framed token
-// sequence. Reuse its tags on exact equality, never byte offsets or final spans.
-// Even a single changed token can affect every prediction in its window.
+#[derive(Default)]
+struct FlatWindows {
+    ids: Vec<u32>,
+    offsets: Vec<(usize, usize)>,
+    metas: Vec<WindowMeta>,
+}
+
+impl FlatWindows {
+    fn push(&mut self, text_idx: usize, ids: &[u32], offsets: &[(usize, usize)]) {
+        let start = self.ids.len();
+        self.ids.extend_from_slice(ids);
+        self.offsets.extend_from_slice(offsets);
+        self.metas.push(WindowMeta {
+            text_idx,
+            start,
+            len: ids.len(),
+        });
+    }
+
+    fn is_empty(&self) -> bool {
+        self.metas.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct FlatTagBatch {
+    tags: Vec<u32>,
+    bounds: Vec<(usize, usize)>,
+}
+
+impl FlatTagBatch {
+    fn clear(&mut self) {
+        self.tags.clear();
+        self.bounds.clear();
+    }
+
+    fn push(&mut self, row: &[u32]) {
+        let start = self.tags.len();
+        self.tags.extend_from_slice(row);
+        self.bounds.push((start, self.tags.len()));
+    }
+
+    fn len(&self) -> usize {
+        self.bounds.len()
+    }
+
+    fn get(&self, idx: usize) -> Option<&[u32]> {
+        let &(s, e) = self.bounds.get(idx)?;
+        self.tags.get(s..e)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u32]> {
+        self.bounds.iter().filter_map(|&(s, e)| self.tags.get(s..e))
+    }
+}
+
+enum SlotPrediction {
+    Cached(Arc<[u32]>),
+    Fresh(usize),
+    Pending,
+}
+
+// The classifier sees only the complete, framed token sequence. Reuse its tags
+// on exact equality (both intra-group and across calls via the bounded cache),
+// never byte offsets or final spans. Even a single changed token can affect
+// every prediction in its window.
+#[allow(clippy::too_many_arguments)]
 fn classify_windows(
-    windows: &[WindowRef],
+    metas: &[WindowMeta],
+    all_ids: &[u32],
+    all_offsets: &[(usize, usize)],
     texts: &[&str],
     per_text: &mut [Vec<Span>],
     batch_size: usize,
-    mut classify: impl FnMut(&[&[u32]]) -> Vec<Vec<u32>>,
+    cache: Option<&Mutex<WindowPredictionCache>>,
+    mut classify: impl FnMut(&[&[u32]], &mut FlatTagBatch),
 ) -> Result<(), CollectorError> {
-    let mut index = std::collections::HashMap::new();
-    let mut unique = Vec::new();
-    let mut order = Vec::with_capacity(windows.len());
-    for win in windows {
-        let ids = win.ids.as_slice();
-        let slot = index.entry(ids).or_insert_with(|| {
-            unique.push(ids);
-            unique.len() - 1
-        });
-        order.push(*slot);
+    let mut index: HashMap<&[u32], usize> = HashMap::with_capacity(metas.len());
+    let mut unique_ids: Vec<&[u32]> = Vec::new();
+    let mut resolved: Vec<SlotPrediction> = Vec::new();
+    let mut order: Vec<usize> = Vec::with_capacity(metas.len());
+
+    {
+        let cache_guard = cache.and_then(|c| c.lock().ok());
+        for meta in metas {
+            let Some(ids) = all_ids.get(meta.start..meta.start + meta.len) else {
+                return Err(CollectorError::Detector(
+                    "window slice out of bounds".into(),
+                ));
+            };
+            let slot = *index.entry(ids).or_insert_with(|| {
+                let s = unique_ids.len();
+                unique_ids.push(ids);
+                let pred = match cache_guard.as_ref().and_then(|c| c.get(ids)) {
+                    Some(hit) => SlotPrediction::Cached(hit),
+                    None => SlotPrediction::Pending,
+                };
+                resolved.push(pred);
+                s
+            });
+            order.push(slot);
+        }
     }
 
-    let mut predictions = Vec::with_capacity(unique.len());
-    for batch in unique.chunks(batch_size) {
-        let tags = classify(batch);
-        if tags.len() != batch.len()
-            || tags
+    let mut miss_slots: Vec<usize> = Vec::new();
+    let mut miss_ids: Vec<&[u32]> = Vec::new();
+    for (slot, (ids, pred)) in unique_ids.iter().zip(resolved.iter()).enumerate() {
+        if matches!(pred, SlotPrediction::Pending) {
+            miss_slots.push(slot);
+            miss_ids.push(ids);
+        }
+    }
+
+    let mut batch_out = FlatTagBatch::default();
+    let mut fresh_tags = FlatTagBatch::default();
+    for (slot_chunk, id_chunk) in miss_slots
+        .chunks(batch_size)
+        .zip(miss_ids.chunks(batch_size))
+    {
+        batch_out.clear();
+        classify(id_chunk, &mut batch_out);
+        if batch_out.len() != id_chunk.len()
+            || batch_out
                 .iter()
-                .zip(batch)
+                .zip(id_chunk.iter())
                 .any(|(row, ids)| row.len() != ids.len())
         {
             return Err(CollectorError::Detector(
                 "incomplete token predictions".into(),
             ));
         }
-        predictions.extend(tags);
+        for (&slot, row) in slot_chunk.iter().zip(batch_out.iter()) {
+            let fresh_idx = fresh_tags.len();
+            fresh_tags.push(row);
+            if let Some(entry) = resolved.get_mut(slot) {
+                *entry = SlotPrediction::Fresh(fresh_idx);
+            }
+        }
     }
-    for (win, slot) in windows.iter().zip(order) {
-        let spans = decode_bio_spans(&predictions[slot], &win.offsets, texts[win.text_idx]);
-        per_text[win.text_idx].extend(spans);
+
+    if let Some(c) = cache
+        && fresh_tags.len() > 0
+        && let Ok(mut guard) = c.lock()
+    {
+        for (&ids, row) in miss_ids.iter().zip(fresh_tags.iter()) {
+            guard.insert_slice(ids, row);
+        }
+    }
+
+    for (meta, slot) in metas.iter().zip(order) {
+        let tags: &[u32] = match resolved.get(slot) {
+            Some(SlotPrediction::Cached(arc)) => arc.as_ref(),
+            Some(SlotPrediction::Fresh(idx)) => match fresh_tags.get(*idx) {
+                Some(slice) => slice,
+                None => {
+                    return Err(CollectorError::Detector(
+                        "missing fresh token prediction".into(),
+                    ));
+                }
+            },
+            _ => {
+                return Err(CollectorError::Detector(
+                    "missing token prediction slot".into(),
+                ));
+            }
+        };
+        let Some(offsets) = all_offsets.get(meta.start..meta.start + meta.len) else {
+            return Err(CollectorError::Detector(
+                "window offsets out of bounds".into(),
+            ));
+        };
+        let (Some(&text), Some(dest)) = (texts.get(meta.text_idx), per_text.get_mut(meta.text_idx))
+        else {
+            return Err(CollectorError::Detector("text index out of bounds".into()));
+        };
+        let spans = decode_bio_spans(tags, offsets, text);
+        dest.extend(spans);
     }
     Ok(())
 }
@@ -607,31 +836,34 @@ fn compute_verified_upstream_model_digest(
     files: &[(&str, &Path)],
 ) -> Result<String, CollectorError> {
     use sha2::{Digest, Sha256};
-    use std::io::Read;
 
     let mut sorted: Vec<(&str, &Path)> = files.to_vec();
     sorted.sort_by_key(|(name, _)| *name);
 
     let mut manifest_hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut file_hex = String::with_capacity(64);
     for (canonical_name, path) in sorted {
-        let mut f = std::fs::File::open(path).map_err(|e| {
+        let f = std::fs::File::open(path).map_err(|e| {
             CollectorError::Detector(format!(
                 "failed to verify model file {} on disk: {e}",
                 path.display()
             ))
         })?;
+        let mut reader = std::io::BufReader::with_capacity(64 * 1024, f);
         let mut file_hasher = Sha256::new();
         loop {
-            let n = f.read(&mut buf).map_err(|e| {
+            let chunk = reader.fill_buf().map_err(|e| {
                 CollectorError::Detector(format!("failed reading model file {canonical_name}: {e}"))
             })?;
-            if n == 0 {
+            if chunk.is_empty() {
                 break;
             }
-            file_hasher.update(&buf[..n]);
+            file_hasher.update(chunk);
+            let consumed = chunk.len();
+            reader.consume(consumed);
         }
-        let file_hex = format!("{:x}", file_hasher.finalize());
+        file_hex.clear();
+        let _ = write!(&mut file_hex, "{:x}", file_hasher.finalize());
         manifest_hasher.update(file_hex.as_bytes());
         manifest_hasher.update(b"  ");
         manifest_hasher.update(canonical_name.as_bytes());
@@ -649,7 +881,7 @@ impl PiiDetector for Eg2CpuDetector {
         Some(self.verified_model_digest.clone())
     }
 
-    fn detect_batch(&self, texts: &[&str]) -> Result<Vec<Vec<Span>>, CollectorError> {
+    fn detect_batch(&self, texts: &[&str]) -> Result<SpanBatch, CollectorError> {
         let mut all_spans = self.model_spans_batch(texts)?;
         let inner_cb = |decoded: &str| self.model_spans_single(decoded);
         for (spans, &text) in all_spans.iter_mut().zip(texts.iter()) {
@@ -718,17 +950,12 @@ fn decode_bio_spans(tags: &[u32], offsets: &[(usize, usize)], text: &str) -> Vec
 
     let mut clean: Vec<Span> = Vec::with_capacity(raw.len());
     for mut s in raw {
-        while s.start < s.end
-            && let Some(ch) = text[s.start..s.end].chars().next()
-            && matches!(ch, ' ' | '\t' | '\n' | '\r' | '\'' | '"')
-        {
-            s.start += ch.len_utf8();
-        }
-        while s.start < s.end
-            && let Some(ch) = text[s.start..s.end].chars().next_back()
-            && matches!(ch, ' ' | '\t' | '\n' | '\r' | '\'' | '"' | ',' | ';')
-        {
-            s.end -= ch.len_utf8();
+        if let Some(slice) = text.get(s.start..s.end) {
+            let after_left = slice.trim_start_matches([' ', '\t', '\n', '\r', '\'', '"']);
+            s.start += slice.len() - after_left.len();
+            let after_right =
+                after_left.trim_end_matches([' ', '\t', '\n', '\r', '\'', '"', ',', ';']);
+            s.end = s.start + after_right.len();
         }
         if s.start < s.end {
             clean.push(s);
@@ -739,25 +966,18 @@ fn decode_bio_spans(tags: &[u32], offsets: &[(usize, usize)], text: &str) -> Vec
     let mut out: Vec<Span> = Vec::with_capacity(clean.len());
     for mut s in clean {
         if s.label.is_secret() && s.label != SpanLabel::SecretPrivateKey {
-            while s.start > 0
-                && let Some(ch) = text[..s.start].chars().next_back()
-                && !is_stop_left(ch)
-            {
-                s.start -= ch.len_utf8();
+            if let Some(prefix) = text.get(..s.start) {
+                s.start = prefix.trim_end_matches(|c| !is_stop_left(c)).len();
             }
-            while s.end < text.len()
-                && let Some(ch) = text[s.end..].chars().next()
-                && !is_stop_right(ch)
-            {
-                s.end += ch.len_utf8();
+            if let Some(suffix) = text.get(s.end..) {
+                let trimmed = suffix.trim_start_matches(|c| !is_stop_right(c));
+                s.end += suffix.len() - trimmed.len();
             }
             if s.end > s.start
-                && text[s.start..s.end].ends_with('.')
-                && (s.end == text.len()
-                    || text[s.end..]
-                        .chars()
-                        .next()
-                        .is_some_and(char::is_whitespace))
+                && text.get(s.start..s.end).is_some_and(|w| w.ends_with('.'))
+                && text
+                    .get(s.end..)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
             {
                 s.end -= 1;
             }
@@ -765,17 +985,14 @@ fn decode_bio_spans(tags: &[u32], offsets: &[(usize, usize)], text: &str) -> Vec
             // Snap subword token boundaries to full ASCII alphanumeric word boundaries
             // so BPE/SentencePiece splits (e.g. postal code `9|4043` or surname subwords)
             // never leak trailing/leading fragments.
-            while s.start > 0
-                && let Some(ch) = text[..s.start].chars().next_back()
-                && ch.is_ascii_alphanumeric()
-            {
-                s.start -= ch.len_utf8();
+            if let Some(prefix) = text.get(..s.start) {
+                s.start = prefix
+                    .trim_end_matches(|c: char| c.is_ascii_alphanumeric())
+                    .len();
             }
-            while s.end < text.len()
-                && let Some(ch) = text[s.end..].chars().next()
-                && ch.is_ascii_alphanumeric()
-            {
-                s.end += ch.len_utf8();
+            if let Some(suffix) = text.get(s.end..) {
+                let trimmed = suffix.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+                s.end += suffix.len() - trimmed.len();
             }
             // If a PERSON span covers a capitalized given name and is immediately followed
             // by a single space + capitalized surname token, complete the full name span
@@ -798,8 +1015,8 @@ fn decode_bio_spans(tags: &[u32], offsets: &[(usize, usize)], text: &str) -> Vec
         if let Some(last) = out.last_mut()
             && last.label == s.label
             && s.start >= last.end
+            && let Some(gap) = text.get(last.end..s.start)
         {
-            let gap = &text[last.end..s.start];
             let merge_address = last.label == SpanLabel::Address
                 && gap.len() <= 6
                 && gap
@@ -959,18 +1176,22 @@ pub fn apply_spans(text: &str, spans: &[Span]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     for s in spans {
-        if s.start < cursor
-            || s.end > text.len()
-            || !text.is_char_boundary(s.start)
-            || !text.is_char_boundary(s.end)
-        {
+        if s.start < cursor {
             continue;
         }
-        out.push_str(&text[cursor..s.start]);
+        let Some(prefix) = text.get(cursor..s.start) else {
+            continue;
+        };
+        if text.get(s.start..s.end).is_none() {
+            continue;
+        }
+        out.push_str(prefix);
         out.push_str(s.label.placeholder());
         cursor = s.end;
     }
-    out.push_str(&text[cursor..]);
+    if let Some(tail) = text.get(cursor..) {
+        out.push_str(tail);
+    }
     out
 }
 
@@ -1050,24 +1271,28 @@ mod tests {
     #[test]
     fn reuse_exact_token_predictions_with_each_occurrences_offsets_in_order() {
         let texts = ["Alice bob Alice", "é Alice"];
-        let window = |text_idx, token, start, end| WindowRef {
-            text_idx,
-            ids: vec![2, token, 1],
-            offsets: vec![(0, 0), (start, end), (0, 0)],
-        };
-        let windows = [
-            window(0, 42, 0, 5),
-            window(0, 43, 6, 9),
-            window(0, 42, 10, 15),
-            window(1, 42, 3, 8),
-        ];
+        let mut windows = FlatWindows::default();
+        for (text_idx, token, start, end) in
+            [(0, 42, 0, 5), (0, 43, 6, 9), (0, 42, 10, 15), (1, 42, 3, 8)]
+        {
+            windows.push(text_idx, &[2, token, 1], &[(0, 0), (start, end), (0, 0)]);
+        }
         let mut predictions = vec![vec![], vec![]];
         let mut seen = vec![];
-        classify_windows(&windows, &texts, &mut predictions, 1, |batch| {
-            assert_eq!(batch.len(), 1);
-            seen.push(batch[0][1]);
-            vec![vec![0, if batch[0][1] == 42 { 1 } else { 7 }, 0]]
-        })
+        classify_windows(
+            &windows.metas,
+            &windows.ids,
+            &windows.offsets,
+            &texts,
+            &mut predictions,
+            1,
+            None,
+            |batch, out| {
+                assert_eq!(batch.len(), 1);
+                seen.push(batch[0][1]);
+                out.push(&[0, if batch[0][1] == 42 { 1 } else { 7 }, 0]);
+            },
+        )
         .expect("complete");
         assert_eq!(seen, [42, 43]);
         let spans: Vec<_> = predictions
@@ -1087,17 +1312,173 @@ mod tests {
     }
 
     #[test]
-    fn reject_incomplete_classification() {
-        let win = WindowRef {
-            text_idx: 0,
-            ids: vec![1],
-            offsets: vec![(0, 1)],
+    fn window_prediction_cache_is_bit_for_bit_identical_across_calls_and_evictions() {
+        // Synthetic multi-turn texts sharing identical framed 512/128 windows across calls,
+        // plus distinct windows that force eviction under a tight capacity bound.
+        let texts_turn1 = ["Alice in turn one", "Bob in turn one"];
+        let texts_turn2 = ["Alice in turn two", "Carol in turn two", "Alice again"];
+
+        let synthetic_model = |ids: &[u32]| -> Vec<u32> {
+            // Deterministic context-sensitive tagger: any single token change alters tags.
+            let has_person = ids.contains(&100);
+            let has_email = ids.contains(&200);
+            ids.iter()
+                .map(|&tok| match tok {
+                    100 => 1,
+                    101 if has_person => 2,
+                    200 if has_email => 7,
+                    _ => 0,
+                })
+                .collect()
         };
+
+        let mut w1 = FlatWindows::default();
+        w1.push(0, &[2, 100, 101, 1], &[(0, 0), (0, 2), (2, 5), (0, 0)]);
+        w1.push(1, &[2, 200, 1], &[(0, 0), (0, 3), (0, 0)]);
+
+        let mut w2 = FlatWindows::default();
+        // Exact same framed token sequence as w1[0], different offsets & text:
+        w2.push(0, &[2, 100, 101, 1], &[(0, 0), (0, 2), (2, 5), (0, 0)]);
+        // New window that triggers eviction when max_entries = 2:
+        w2.push(1, &[2, 100, 200, 1], &[(0, 0), (0, 2), (2, 5), (0, 0)]);
+        // Re-uses w1[0] again:
+        w2.push(2, &[2, 100, 101, 1], &[(0, 0), (0, 2), (2, 5), (0, 0)]);
+
+        // Uncached baseline
+        let mut uncached1 = vec![vec![]; texts_turn1.len()];
+        let mut uncached2 = vec![vec![]; texts_turn2.len()];
+        let mut uncached_calls = 0usize;
+        classify_windows(
+            &w1.metas,
+            &w1.ids,
+            &w1.offsets,
+            &texts_turn1,
+            &mut uncached1,
+            2,
+            None,
+            |batch, out| {
+                for &ids in batch {
+                    uncached_calls += 1;
+                    out.push(&synthetic_model(ids));
+                }
+            },
+        )
+        .expect("uncached1");
+        classify_windows(
+            &w2.metas,
+            &w2.ids,
+            &w2.offsets,
+            &texts_turn2,
+            &mut uncached2,
+            2,
+            None,
+            |batch, out| {
+                for &ids in batch {
+                    uncached_calls += 1;
+                    out.push(&synthetic_model(ids));
+                }
+            },
+        )
+        .expect("uncached2");
+
+        // Cached run with tight bound (max_entries = 2)
+        let cache = Mutex::new(WindowPredictionCache::new(2, 1024));
+        let mut cached1 = vec![vec![]; texts_turn1.len()];
+        let mut cached2 = vec![vec![]; texts_turn2.len()];
+        let mut cached_calls = 0usize;
+        classify_windows(
+            &w1.metas,
+            &w1.ids,
+            &w1.offsets,
+            &texts_turn1,
+            &mut cached1,
+            2,
+            Some(&cache),
+            |batch, out| {
+                for &ids in batch {
+                    cached_calls += 1;
+                    out.push(&synthetic_model(ids));
+                }
+            },
+        )
+        .expect("cached1");
+        classify_windows(
+            &w2.metas,
+            &w2.ids,
+            &w2.offsets,
+            &texts_turn2,
+            &mut cached2,
+            2,
+            Some(&cache),
+            |batch, out| {
+                for &ids in batch {
+                    cached_calls += 1;
+                    out.push(&synthetic_model(ids));
+                }
+            },
+        )
+        .expect("cached2");
+
+        // Exact equivalence across both turns, and fewer model invocations on turn 2.
+        assert_eq!(cached1, uncached1);
+        assert_eq!(cached2, uncached2);
+        assert_eq!(uncached_calls, 4);
+        assert_eq!(cached_calls, 3);
+        let guard = cache.lock().expect("lock");
+        assert!(guard.entries.len() <= 2);
+        assert!(guard.bytes_used <= 1024);
+    }
+
+    #[test]
+    fn window_prediction_cache_enforces_byte_budget_and_exact_key_equality() {
+        // Each 4-token entry costs (4 + 4) * 4 = 32 bytes. Budget of 64 bytes fits at most 2.
+        let mut cache = WindowPredictionCache::new(16, 64);
+        cache.insert_slice(&[2, 10, 20, 1], &[0, 1, 2, 0]);
+        cache.insert_slice(&[2, 10, 21, 1], &[0, 0, 7, 0]);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.bytes_used, 64);
+
+        // Single-token difference MUST NOT collide.
+        assert_eq!(
+            cache.get(&[2, 10, 20, 1]).as_deref(),
+            Some([0, 1, 2, 0].as_slice())
+        );
+        assert_eq!(
+            cache.get(&[2, 10, 21, 1]).as_deref(),
+            Some([0, 0, 7, 0].as_slice())
+        );
+        assert!(cache.get(&[2, 10, 22, 1]).is_none());
+
+        // Inserting a 3rd entry evicts the oldest entry to stay within 64 bytes.
+        cache.insert_slice(&[2, 10, 22, 1], &[0, 3, 4, 0]);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.bytes_used, 64);
+        assert!(cache.get(&[2, 10, 20, 1]).is_none());
+        assert_eq!(
+            cache.get(&[2, 10, 22, 1]).as_deref(),
+            Some([0, 3, 4, 0].as_slice())
+        );
+    }
+
+    #[test]
+    fn reject_incomplete_classification() {
+        let mut windows = FlatWindows::default();
+        windows.push(0, &[1], &[(0, 1)]);
         for tags in [vec![], vec![vec![]]] {
-            let result =
-                classify_windows(std::slice::from_ref(&win), &["a"], &mut [vec![]], 6, |_| {
-                    tags.clone()
-                });
+            let result = classify_windows(
+                &windows.metas,
+                &windows.ids,
+                &windows.offsets,
+                &["a"],
+                &mut [vec![]],
+                6,
+                None,
+                |_, out| {
+                    for row in &tags {
+                        out.push(row);
+                    }
+                },
+            );
             assert!(matches!(result, Err(CollectorError::Detector(_))));
         }
     }
