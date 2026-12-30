@@ -117,7 +117,12 @@ pub enum Command {
     /// Stateless, zero-DB, privacy-first search across allowed sessions (prints metadata, counts, and signals — never raw trace text).
     Search(Box<SearchArgs>),
 
-    /// Local sub-millisecond 2-tier friction-span triage for ATIF v2.0 traces (Tier 0 rules + Tier 1 fast-path + FrictionRiskGuard).
+    /// Sub-millisecond span-level friction triage on ATIF/JSONL trajectories (for session-level metadata signals, use `discover --signals`).
+    #[command(
+        about = "Sub-millisecond span-level friction triage on ATIF/JSONL trajectories (for session-level metadata signals, use `discover --signals`).",
+        long_about = "Sub-millisecond span-level friction triage on ATIF/JSONL trajectories (for session-level metadata signals, use `discover --signals`).\n\n\
+                      Runs Tier-0 deterministic CLI/OS failure rules + Tier-1 fast-path structural/TF-IDF classification + FrictionRiskGuard abstention to emit per-span friction labels and a compact LLM TracePress escalation list — without printing raw trace text."
+    )]
     Triage(Box<TriageArgs>),
 
     /// Preflight a single session locally. No trace text, artifact, upload or final scan.
@@ -296,8 +301,16 @@ pub struct SearchArgs {
 #[derive(Debug, clap::Args)]
 pub struct TriageArgs {
     /// Input ATIF v2.0 `.atif.jsonl` or span JSONL file (pass `-` to read from stdin).
-    #[arg(long)]
-    pub input: PathBuf,
+    #[arg(
+        value_name = "INPUT",
+        conflicts_with = "input_flag",
+        required_unless_present = "input_flag"
+    )]
+    pub input: Option<PathBuf>,
+
+    /// Input ATIF v2.0 `.atif.jsonl` or span JSONL file (alternative to positional INPUT; pass `-` for stdin).
+    #[arg(long = "input", value_name = "FILE")]
+    pub input_flag: Option<PathBuf>,
 
     /// Optional compiled Tier-1 model weights JSON (`span-triage-model/v1`). Uses the built-in calibrated structural model when omitted.
     #[arg(long)]

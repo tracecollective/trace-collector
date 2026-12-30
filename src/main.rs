@@ -5,7 +5,7 @@ use serde_json::json;
 
 use std::env;
 use std::fs;
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode as StdExitCode;
 use std::sync::Arc;
 use trace_collector::cli::{
@@ -50,6 +50,30 @@ fn main() -> StdExitCode {
             eprintln!("error: {err}");
             err.exit_code().into_process_code()
         }
+    }
+}
+
+/// Write `text` to stdout, treating `BrokenPipe` (e.g. `| head`) as clean EOF (exit 0).
+fn write_stdout_all(text: &str) -> Result<(), CollectorError> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(CollectorError::io("<stdout>", err)),
+    }
+}
+
+/// Write `text` followed by a newline to stdout, treating `BrokenPipe` as clean EOF (exit 0).
+fn write_stdout_line(text: &str) -> Result<(), CollectorError> {
+    let mut out = std::io::stdout().lock();
+    let res = out
+        .write_all(text.as_bytes())
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.flush());
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(CollectorError::io("<stdout>", err)),
     }
 }
 
@@ -122,9 +146,9 @@ fn assess_source(
 
 fn print_assessment(report: &Assessment, json: bool) -> Result<ExitCode, CollectorError> {
     if json {
-        println!("{}", serde_json::to_string_pretty(&report.report(false))?);
+        write_stdout_line(&serde_json::to_string_pretty(&report.report(false))?)?;
     } else {
-        print!("{}", report.describe());
+        write_stdout_all(&report.describe())?;
     }
     Ok(if report.pending() || report.ignored_file_hold() {
         ExitCode::SafetyBlock
@@ -153,9 +177,9 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
         Command::Doctor { json, model_dir } => {
             let report = run_doctor(model_dir.as_deref());
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
             } else {
-                print!("{}", format_human_table(&report));
+                write_stdout_all(&format_human_table(&report))?;
             }
             if report.ready {
                 Ok(ExitCode::Success)
@@ -166,15 +190,15 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
         Command::Explain { topic, json } => {
             let doc = get_explain(topic);
             if json {
-                println!("{}", serde_json::to_string_pretty(&doc)?);
+                write_stdout_line(&serde_json::to_string_pretty(&doc)?)?;
             } else {
-                print!("{}", format_explain(&doc));
+                write_stdout_all(&format_explain(&doc))?;
             }
             Ok(ExitCode::Success)
         }
         Command::Capabilities { json: _ } => {
             let caps = capabilities();
-            println!("{}", serde_json::to_string_pretty(&caps)?);
+            write_stdout_line(&serde_json::to_string_pretty(&caps)?)?;
             Ok(ExitCode::Success)
         }
         Command::Discover(args) => {
@@ -201,9 +225,9 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             opts.signals = signals;
             let report = discover_sessions(&roots, &opts)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
             } else {
-                print!("{}", format_discovery_table(&report));
+                write_stdout_all(&format_discovery_table(&report))?;
             }
             Ok(ExitCode::Success)
         }
@@ -263,15 +287,16 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             };
             let report = search_sessions(&roots, &opts)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
             } else {
-                print!("{}", format_search_table(&report));
+                write_stdout_all(&format_search_table(&report))?;
             }
             Ok(ExitCode::Success)
         }
         Command::Triage(args) => {
             let TriageArgs {
                 input,
+                input_flag,
                 model,
                 tau,
                 tau_none,
@@ -279,6 +304,12 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                 escalations_only,
                 json,
             } = *args;
+            let input = input
+                .or(input_flag)
+                .ok_or_else(|| CollectorError::InvalidInput {
+                    message: "missing input path for `triage`".to_owned(),
+                    hint: "pass `<INPUT>` or `--input <FILE>` (or `-` for stdin)".to_owned(),
+                })?;
             let policy = TriagePolicy::try_new(tau, tau_none, !no_tier0)?;
             let (raw_jsonl, input_label) = if input.as_os_str() == "-" {
                 let mut buf = String::new();
@@ -310,9 +341,9 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                 escalations_only,
             );
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
             } else {
-                print!("{}", format_triage_table(&report));
+                write_stdout_all(&format_triage_table(&report))?;
             }
             Ok(ExitCode::Success)
         }
@@ -620,9 +651,9 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                 runtime.block_on(execute_submit(&request, tc_transport, hf_transport))?;
 
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
             } else {
-                print!("{}", format_submit_human(&report));
+                write_stdout_all(&format_submit_human(&report))?;
             }
             Ok(code)
         }
@@ -643,9 +674,10 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
             };
             let (output, code) = run_review(&mut session, mode, color_mode)?;
             if let Some(text) = output {
-                print!("{text}");
-                if !text.ends_with('\n') {
-                    println!();
+                if text.ends_with('\n') {
+                    write_stdout_all(&text)?;
+                } else {
+                    write_stdout_line(&text)?;
                 }
             }
             Ok(code)
@@ -685,9 +717,9 @@ fn run_workspace(action: WorkspaceCommand) -> Result<ExitCode, CollectorError> {
                     "count": items.len(),
                     "sessions": items,
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                write_stdout_line(&serde_json::to_string_pretty(&payload)?)?;
             } else {
-                print!("{}", format_sessions_table(&items));
+                write_stdout_all(&format_sessions_table(&items))?;
             }
             Ok(ExitCode::Success)
         }
@@ -711,9 +743,9 @@ fn run_workspace(action: WorkspaceCommand) -> Result<ExitCode, CollectorError> {
                     "count": matches.len(),
                     "matches": matches,
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                write_stdout_line(&serde_json::to_string_pretty(&payload)?)?;
             } else {
-                print!("{}", format_grep_table(&matches));
+                write_stdout_all(&format_grep_table(&matches))?;
             }
             Ok(ExitCode::Success)
         }

@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
 use trace_collector::triage::{
@@ -351,4 +351,115 @@ fn capabilities_advertises_triage_and_fast_path_parity_holds() {
     // Verify default policy uses RiskGuard (+0.08).
     let policy = TriagePolicy::default();
     assert!((policy.effective_tau_none() - 0.93).abs() < 1e-12);
+}
+
+#[test]
+fn cli_triage_positional_input_conflicts_and_help_copy() {
+    let dir = TempDir::new().expect("tempdir");
+    let atif_path = dir.path().join("pos.atif.jsonl");
+    let line = json!({
+        "session_id": "demo__pos",
+        "steps": [{
+            "step_id": 1,
+            "tool_calls": [{"arguments": {"command": "cat missing.rs", "exit_code": 1, "output_chars": 55}}],
+            "observation": {"results": [{"content": "cat: missing.rs: No such file or directory"}]}
+        }]
+    });
+    std::fs::write(&atif_path, format!("{line}\n")).expect("write atif");
+
+    // Positional <INPUT> succeeds without --input.
+    let pos_out = Command::new(bin())
+        .arg("triage")
+        .arg(&atif_path)
+        .arg("--json")
+        .output()
+        .expect("run positional triage");
+    assert!(
+        pos_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pos_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&pos_out.stdout).expect("parse json");
+    assert_eq!(report["summary"]["total_spans"], 1);
+    assert_eq!(report["spans"][0]["label"], "shell_error");
+
+    // Providing both positional and --input fails cleanly.
+    let both = Command::new(bin())
+        .arg("triage")
+        .arg(&atif_path)
+        .arg("--input")
+        .arg(&atif_path)
+        .output()
+        .expect("run conflicting args");
+    assert!(!both.status.success());
+
+    // Omitting both positional and --input fails cleanly.
+    let missing = Command::new(bin())
+        .args(["triage", "--json"])
+        .output()
+        .expect("run missing input");
+    assert!(!missing.status.success());
+
+    // Help copy clearly distinguishes span-level triage from `discover --signals`.
+    let help = Command::new(bin())
+        .args(["triage", "--help"])
+        .output()
+        .expect("run triage --help");
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_text.contains("span-level friction triage")
+            && help_text.contains("discover --signals"),
+        "unexpected help text: {help_text}"
+    );
+}
+
+#[test]
+fn cli_triage_handles_broken_pipe_cleanly_without_panicking() {
+    let dir = TempDir::new().expect("tempdir");
+    let atif_path = dir.path().join("large.atif.jsonl");
+
+    // Emit 600 spans so pretty JSON output exceeds OS pipe buffer (>100 KiB).
+    let mut steps = Vec::with_capacity(600);
+    for i in 1..=600 {
+        steps.push(json!({
+            "step_id": i,
+            "tool_calls": [{"arguments": {"command": format!("sed -n '1,20p' src/f_{i}.rs"), "exit_code": 0, "output_chars": 200}}],
+            "observation": {"results": [{"content": "pub fn ok() -> bool { true }"}]}
+        }));
+    }
+    let row = json!({"session_id": "demo__pipe", "steps": steps});
+    std::fs::write(&atif_path, format!("{row}\n")).expect("write large atif");
+
+    let mut child = Command::new(bin())
+        .arg("triage")
+        .arg(&atif_path)
+        .arg("--json")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn triage");
+
+    // Read a tiny prefix and immediately close the read end (simulating `| head -n 5`).
+    {
+        let mut stdout = child.stdout.take().expect("stdout");
+        let mut buf = [0u8; 64];
+        let n = stdout.read(&mut buf).expect("read prefix");
+        assert!(n > 0);
+        // `stdout` drops here, closing the pipe read end and triggering EPIPE on the child.
+    }
+
+    let mut stderr_buf = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        stderr.read_to_string(&mut stderr_buf).expect("read stderr");
+    }
+    let status = child.wait().expect("wait child");
+    assert!(
+        status.success(),
+        "expected exit 0 on broken pipe, got {status:?}, stderr: {stderr_buf}"
+    );
+    assert!(
+        stderr_buf.is_empty(),
+        "expected empty stderr on broken pipe, got: {stderr_buf}"
+    );
 }

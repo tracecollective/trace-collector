@@ -50,11 +50,117 @@ def collect_atif_files(inputs: list[Path]) -> list[Path]:
     return files
 
 
-def load_atif(path: Path) -> dict[str, Any]:
+def _normalize_content_parts(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, list):
+        parts: list[dict[str, Any]] = []
+        for item in raw:
+            if isinstance(item, dict):
+                parts.append(item)
+            elif isinstance(item, str) and item.strip():
+                parts.append({"type": "text", "text": item})
+        return parts
+    if isinstance(raw, str) and raw.strip():
+        return [{"type": "text", "text": raw}]
+    return []
+
+
+def _extract_harbor_exit_code(
+    args: Any, extra: Any
+) -> int | None:
+    for container in (args, extra):
+        if isinstance(container, dict):
+            ec = container.get("exit_code")
+            if isinstance(ec, int) and not isinstance(ec, bool):
+                return ec
+    return None
+
+
+def _normalize_harbor_step(raw_step: dict[str, Any], idx: int) -> dict[str, Any]:
+    """Normalize a Harbor / session-per-line ATIF step into the canonical step shape."""
+    step_id = raw_step.get("step_id")
+    if not isinstance(step_id, int) or isinstance(step_id, bool):
+        step_id = idx + 1
+
+    content = _normalize_content_parts(raw_step.get("content"))
+    if not content:
+        content = _normalize_content_parts(raw_step.get("message"))
+
+    extra = raw_step.get("extra") if isinstance(raw_step.get("extra"), dict) else {}
+    stop_reason = raw_step.get("stop_reason") or extra.get("stop_reason")
+
+    raw_actions = raw_step.get("actions")
+    if isinstance(raw_actions, list) and raw_actions:
+        actions = [a for a in raw_actions if isinstance(a, dict)]
+    else:
+        obs = raw_step.get("observation")
+        obs_results: list[dict[str, Any]] = []
+        if isinstance(obs, dict) and isinstance(obs.get("results"), list):
+            obs_results = [r for r in obs["results"] if isinstance(r, dict)]
+        by_call_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for res in obs_results:
+            cid = res.get("source_call_id")
+            if isinstance(cid, str) and cid:
+                by_call_id[cid].append(res)
+
+        actions = []
+        tool_calls = raw_step.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tc_idx, tc in enumerate(tool_calls):
+                if not isinstance(tc, dict):
+                    continue
+                call_id = tc.get("tool_call_id") or tc.get("id")
+                name = str(tc.get("function_name") or tc.get("name") or "unknown")
+                args = tc.get("arguments")
+                matched_obs: list[dict[str, Any]] = []
+                if isinstance(call_id, str) and call_id in by_call_id:
+                    matched_obs = by_call_id[call_id]
+                elif tc_idx < len(obs_results):
+                    matched_obs = [obs_results[tc_idx]]
+
+                output_parts: list[dict[str, Any]] = []
+                for res in matched_obs:
+                    output_parts.extend(_normalize_content_parts(res.get("content")))
+
+                errored = tc.get("errored")
+                if not isinstance(errored, bool):
+                    ec = _extract_harbor_exit_code(args, extra)
+                    if ec is not None:
+                        errored = ec != 0
+                    elif isinstance(extra.get("errored"), bool):
+                        errored = extra["errored"]
+                    else:
+                        errored = None
+
+                actions.append(
+                    {
+                        "name": name,
+                        "errored": errored,
+                        "arguments": args,
+                        "output": output_parts,
+                    }
+                )
+
+    source = raw_step.get("source")
+    if not isinstance(source, str) or not source:
+        source = "agent" if actions else "unknown"
+
+    return {
+        "step_id": step_id,
+        "source": source,
+        "content": content,
+        "actions": actions,
+        "stop_reason": stop_reason,
+    }
+
+
+def load_atif_docs(path: Path) -> list[dict[str, Any]]:
+    """Load one or more ATIF trajectories from streaming prepared ATIF or Harbor ATIF v2.0."""
     meta: dict[str, Any] = {}
     trajectory_id: str | None = None
     trajectory: dict[str, Any] = {}
-    steps: list[dict[str, Any]] = []
+    streaming_steps: list[dict[str, Any]] = []
+    harbor_docs: list[dict[str, Any]] = []
+    saw_streaming = False
     bad_lines = 0
 
     with path.open("r", encoding="utf-8") as fh:
@@ -67,28 +173,71 @@ def load_atif(path: Path) -> dict[str, Any]:
             except json.JSONDecodeError:
                 bad_lines += 1
                 continue
+            if not isinstance(rec, dict):
+                continue
             rtype = rec.get("type")
             if rtype == "meta":
+                saw_streaming = True
                 meta = rec.get("meta") or {}
             elif rtype == "trajectory":
+                saw_streaming = True
                 trajectory_id = rec.get("trajectory_id")
                 trajectory = rec.get("trajectory") or {}
             elif rtype == "step":
+                saw_streaming = True
                 if trajectory_id is None:
                     trajectory_id = rec.get("trajectory_id")
                 step = rec.get("step")
                 if isinstance(step, dict):
-                    steps.append(step)
+                    streaming_steps.append(step)
+            elif isinstance(rec.get("steps"), list):
+                raw_steps = [s for s in rec["steps"] if isinstance(s, dict)]
+                norm_steps = [
+                    _normalize_harbor_step(s, idx) for idx, s in enumerate(raw_steps)
+                ]
+                tid = (
+                    rec.get("session_id")
+                    or rec.get("trajectory_id")
+                    or path.stem
+                )
+                agent_obj = rec.get("agent")
+                agent_name = (
+                    agent_obj.get("name", "unknown")
+                    if isinstance(agent_obj, dict)
+                    else (str(agent_obj) if isinstance(agent_obj, str) and agent_obj else "unknown")
+                )
+                harbor_docs.append(
+                    {
+                        "file": str(path),
+                        "trajectory_id": str(tid),
+                        "agent": str(agent_name),
+                        "schema_version": rec.get("schema_version"),
+                        "declared_step_count": len(norm_steps),
+                        "steps": norm_steps,
+                        "bad_lines": 0,
+                    }
+                )
 
-    return {
-        "file": str(path),
-        "trajectory_id": trajectory_id or path.stem,
-        "agent": (trajectory.get("agent") or {}).get("name", "unknown"),
-        "schema_version": meta.get("schema_version"),
-        "declared_step_count": trajectory.get("step_count"),
-        "steps": steps,
-        "bad_lines": bad_lines,
-    }
+    if harbor_docs and not saw_streaming:
+        harbor_docs[0]["bad_lines"] = bad_lines
+        return harbor_docs
+
+    return [
+        {
+            "file": str(path),
+            "trajectory_id": trajectory_id or path.stem,
+            "agent": (trajectory.get("agent") or {}).get("name", "unknown"),
+            "schema_version": meta.get("schema_version"),
+            "declared_step_count": trajectory.get("step_count"),
+            "steps": streaming_steps,
+            "bad_lines": bad_lines,
+        }
+    ]
+
+
+def load_atif(path: Path) -> dict[str, Any]:
+    docs = load_atif_docs(path)
+    return docs[0]
 
 
 def extract_step_text(step: dict[str, Any]) -> str:
@@ -138,73 +287,73 @@ def summarize_files(files: list[Path], *, top_tools: int) -> dict[str, Any]:
     global_redactions: Counter[str] = Counter()
 
     for fpath in files:
-        doc = load_atif(fpath)
-        tid = doc["trajectory_id"]
-        steps = doc["steps"]
-        sources: Counter[str] = Counter()
-        stop_reasons: Counter[str] = Counter()
-        redactions: Counter[str] = Counter()
-        total_actions = 0
-        with_status = 0
-        errored_actions = 0
-        error_step_ids: list[int] = []
+        for doc in load_atif_docs(fpath):
+            tid = doc["trajectory_id"]
+            steps = doc["steps"]
+            sources: Counter[str] = Counter()
+            stop_reasons: Counter[str] = Counter()
+            redactions: Counter[str] = Counter()
+            total_actions = 0
+            with_status = 0
+            errored_actions = 0
+            error_step_ids: list[int] = []
 
-        for step in steps:
-            step_id = int(step.get("step_id") or 0)
-            sources[str(step.get("source") or "unknown")] += 1
-            sr = step.get("stop_reason")
-            if isinstance(sr, str) and sr:
-                stop_reasons[sr] += 1
-                global_stop_reasons[sr] += 1
-            for part in step.get("content") or []:
-                if isinstance(part, dict):
-                    count_redactions(part, redactions)
-            step_had_err = False
-            for act in step.get("actions") or []:
-                if not isinstance(act, dict):
-                    continue
-                total_actions += 1
-                name = str(act.get("name") or "unknown")
-                ts = tool_stats[name]
-                ts["calls"] += 1
-                errored = act.get("errored")
-                if isinstance(errored, bool):
-                    with_status += 1
-                    ts["with_status"] += 1
-                    if errored:
-                        errored_actions += 1
-                        ts["errors"] += 1
-                        step_had_err = True
-                        if len(ts["sample_failures"]) < 5:
-                            ts["sample_failures"].append(
-                                {"trajectory_id": tid, "step_id": step_id}
-                            )
-                for out_part in act.get("output") or []:
-                    if isinstance(out_part, dict):
-                        count_redactions(out_part, redactions)
-            if step_had_err:
-                error_step_ids.append(step_id)
+            for step in steps:
+                step_id = int(step.get("step_id") or 0)
+                sources[str(step.get("source") or "unknown")] += 1
+                sr = step.get("stop_reason")
+                if isinstance(sr, str) and sr:
+                    stop_reasons[sr] += 1
+                    global_stop_reasons[sr] += 1
+                for part in step.get("content") or []:
+                    if isinstance(part, dict):
+                        count_redactions(part, redactions)
+                step_had_err = False
+                for act in step.get("actions") or []:
+                    if not isinstance(act, dict):
+                        continue
+                    total_actions += 1
+                    name = str(act.get("name") or "unknown")
+                    ts = tool_stats[name]
+                    ts["calls"] += 1
+                    errored = act.get("errored")
+                    if isinstance(errored, bool):
+                        with_status += 1
+                        ts["with_status"] += 1
+                        if errored:
+                            errored_actions += 1
+                            ts["errors"] += 1
+                            step_had_err = True
+                            if len(ts["sample_failures"]) < 5:
+                                ts["sample_failures"].append(
+                                    {"trajectory_id": tid, "step_id": step_id}
+                                )
+                    for out_part in act.get("output") or []:
+                        if isinstance(out_part, dict):
+                            count_redactions(out_part, redactions)
+                if step_had_err:
+                    error_step_ids.append(step_id)
 
-        global_redactions.update(redactions)
-        trajectories.append(
-            {
-                "file": doc["file"],
-                "trajectory_id": tid,
-                "agent": doc["agent"],
-                "step_count": len(steps),
-                "by_source": dict(sources),
-                "total_actions": total_actions,
-                "actions_with_status": with_status,
-                "errored_actions": errored_actions,
-                "error_rate": (
-                    round(errored_actions / with_status, 4) if with_status > 0 else None
-                ),
-                "error_step_ids": error_step_ids[:20],
-                "stop_reasons": dict(stop_reasons),
-                "content_redactions": dict(redactions),
-                "bad_lines": doc["bad_lines"],
-            }
-        )
+            global_redactions.update(redactions)
+            trajectories.append(
+                {
+                    "file": doc["file"],
+                    "trajectory_id": tid,
+                    "agent": doc["agent"],
+                    "step_count": len(steps),
+                    "by_source": dict(sources),
+                    "total_actions": total_actions,
+                    "actions_with_status": with_status,
+                    "errored_actions": errored_actions,
+                    "error_rate": (
+                        round(errored_actions / with_status, 4) if with_status > 0 else None
+                    ),
+                    "error_step_ids": error_step_ids[:20],
+                    "stop_reasons": dict(stop_reasons),
+                    "content_redactions": dict(redactions),
+                    "bad_lines": doc["bad_lines"],
+                }
+            )
 
     leaderboard: list[dict[str, Any]] = []
     for name, st in tool_stats.items():
