@@ -7,6 +7,7 @@ use crate::explain::ExplainTopic;
 use crate::redactor::OpaqueCiphertextPolicy;
 use crate::search::{HarnessFilter, OriginFilter, SearchSort, StopReasonFilter};
 use crate::submit::TargetSelection;
+use crate::triage::DEFAULT_TAU;
 use crate::trufflehog::CredentialProfile;
 use crate::upload_hf::{
     DEFAULT_HF_HUB_ORIGIN, DEFAULT_HF_REVISION, HfDerivativeFormat, HfVisibility,
@@ -115,6 +116,9 @@ pub enum Command {
 
     /// Stateless, zero-DB, privacy-first search across allowed sessions (prints metadata, counts, and signals — never raw trace text).
     Search(Box<SearchArgs>),
+
+    /// Local sub-millisecond 2-tier friction-span triage for ATIF v2.0 traces (Tier 0 rules + Tier 1 fast-path + FrictionRiskGuard).
+    Triage(Box<TriageArgs>),
 
     /// Preflight a single session locally. No trace text, artifact, upload or final scan.
     Assess(Box<AssessArgs>),
@@ -284,6 +288,38 @@ pub struct SearchArgs {
     pub opencode_db: Option<PathBuf>,
 
     /// Emit machine-readable JSON (`search-results/v1`) to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `trace-collector triage`.
+#[derive(Debug, clap::Args)]
+pub struct TriageArgs {
+    /// Input ATIF v2.0 `.atif.jsonl` or span JSONL file (pass `-` to read from stdin).
+    #[arg(long)]
+    pub input: PathBuf,
+
+    /// Optional compiled Tier-1 model weights JSON (`span-triage-model/v1`). Uses the built-in calibrated structural model when omitted.
+    #[arg(long)]
+    pub model: Option<PathBuf>,
+
+    /// Local confidence threshold for flagging friction (default: 0.85 balanced sweet spot).
+    #[arg(long, default_value_t = DEFAULT_TAU)]
+    pub tau: f64,
+
+    /// Explicit FrictionRiskGuard threshold for locally accepting `none` (default: min(0.995, tau + 0.08)).
+    #[arg(long)]
+    pub tau_none: Option<f64>,
+
+    /// Disable deterministic Tier-0 rules and score every span through Tier 1.
+    #[arg(long)]
+    pub no_tier0: bool,
+
+    /// Emit only escalated spans in `spans[]` (summary counts still reflect the full input).
+    #[arg(long)]
+    pub escalations_only: bool,
+
+    /// Emit machine-readable JSON (`span-triage/v1`) to stdout.
     #[arg(long)]
     pub json: bool,
 }

@@ -56,6 +56,12 @@ Handle exit code `2` cleanly:
 Inspect prepared trajectories through bounded summaries rather than loading full `.atif.jsonl` logs into context:
 
 ```sh
+# Sub-millisecond local 2-tier friction-span triage (never prints raw trace text; emits labels + LLM TracePress escalation list)
+trace-collector triage --input <file.atif.jsonl> --tau 0.85 --json
+
+# Or with custom exported Struct+TFIDF-LR weights and escalations-only output for TracePress:
+trace-collector triage --input <file.atif.jsonl> --model <weights.json> --tau 0.85 --escalations-only --json
+
 # Cross-session overview, tool-failure leaderboard, and rendered content_redactions
 python3 <skill-dir>/scripts/slice_atif.py summary <scratch-dir>/out --json
 

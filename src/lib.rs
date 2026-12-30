@@ -26,6 +26,7 @@ pub mod review_tui;
 pub mod search;
 pub mod submit;
 pub mod trace_rules;
+pub mod triage;
 pub mod trufflehog;
 pub mod upload_hf;
 pub mod upload_tc;

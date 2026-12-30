@@ -145,6 +145,7 @@ pub fn capabilities() -> Capabilities {
             "capabilities",
             "discover",
             "search",
+            "triage",
             "assess",
             "prepare",
             "submit",

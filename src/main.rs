@@ -5,12 +5,12 @@ use serde_json::json;
 
 use std::env;
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
 use std::process::ExitCode as StdExitCode;
 use std::sync::Arc;
 use trace_collector::cli::{
     AssessArgs, Cli, Command, DiscoverArgs, PrepareArgs, SearchArgs, SubmitArgs, TraceInput,
-    WorkspaceCommand,
+    TriageArgs, WorkspaceCommand,
 };
 use trace_collector::detector::{Eg2CpuDetector, resolve_model_dir};
 use trace_collector::discover::{DiscoverOptions, discover_sessions, format_discovery_table};
@@ -31,6 +31,9 @@ use trace_collector::search::{
 use trace_collector::submit::{
     HfSubmitTarget, SubmitMode, SubmitRequest, TargetSelection, TcSubmitTarget, execute_submit,
     format_submit_human,
+};
+use trace_collector::triage::{
+    LocalSpanTriageModel, TriagePolicy, format_triage_table, load_spans_from_jsonl, triage_spans,
 };
 use trace_collector::upload_hf::{HfTarget, HfUploadConfig};
 use trace_collector::upload_tc::TcUploadConfig;
@@ -263,6 +266,53 @@ fn run(cli: Cli) -> Result<ExitCode, CollectorError> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print!("{}", format_search_table(&report));
+            }
+            Ok(ExitCode::Success)
+        }
+        Command::Triage(args) => {
+            let TriageArgs {
+                input,
+                model,
+                tau,
+                tau_none,
+                no_tier0,
+                escalations_only,
+                json,
+            } = *args;
+            let policy = TriagePolicy::try_new(tau, tau_none, !no_tier0)?;
+            let (raw_jsonl, input_label) = if input.as_os_str() == "-" {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| CollectorError::io(&input, e))?;
+                (buf, "<stdin>".to_owned())
+            } else {
+                let buf = fs::read_to_string(&input).map_err(|e| CollectorError::io(&input, e))?;
+                (buf, input.display().to_string())
+            };
+            let spans = load_spans_from_jsonl(&raw_jsonl)?;
+            let (triage_model, model_source) = match model {
+                Some(path) => (
+                    LocalSpanTriageModel::load_json(&path)?,
+                    path.display().to_string(),
+                ),
+                None => (
+                    LocalSpanTriageModel::default_builtin(),
+                    "builtin".to_owned(),
+                ),
+            };
+            let report = triage_spans(
+                &spans,
+                &triage_model,
+                &policy,
+                input_label,
+                model_source,
+                escalations_only,
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_triage_table(&report));
             }
             Ok(ExitCode::Success)
         }
