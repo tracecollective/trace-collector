@@ -1678,4 +1678,186 @@ mod tests {
             );
         }
     }
+
+    fn synthetic_window_oracle(ids: &[u32]) -> Vec<u32> {
+        let num_tags = (EGEMMA_LABELS.len() * 2 + 1) as u32;
+        let mut h: u64 = 0x9E37_79B9_7F4A_7C15 ^ (ids.len() as u64);
+        for &tok in ids {
+            h = h
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(u64::from(tok) ^ 0x517C_C1B7_2722_0A95);
+        }
+        ids.iter()
+            .enumerate()
+            .map(|(i, &tok)| {
+                if i == 0 || i + 1 == ids.len() {
+                    0
+                } else {
+                    let mixed = h.rotate_left((i as u32) % 63) ^ u64::from(tok).wrapping_mul(31);
+                    if mixed.is_multiple_of(5) {
+                        ((mixed / 5) as u32) % num_tags
+                    } else {
+                        0
+                    }
+                }
+            })
+            .collect()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn prop_window_prediction_cache_enforces_budgets_and_exact_key_invariance(
+            max_entries in 0usize..=12,
+            max_bytes in 0usize..=512,
+            raw_windows in proptest::collection::vec(
+                proptest::collection::vec(3u32..14u32, 0usize..=32),
+                1..=48
+            ),
+        ) {
+            let mut cache = WindowPredictionCache::new(max_entries, max_bytes);
+
+            for inner in &raw_windows {
+                // Frame as [BOS=2, ..inner.., EOS=1] matching eg2cpu 512/128 framing.
+                let mut framed = Vec::with_capacity(inner.len() + 2);
+                framed.push(2);
+                framed.extend_from_slice(inner);
+                framed.push(1);
+
+                let expected = synthetic_window_oracle(&framed);
+                if let Some(hit) = cache.get(&framed) {
+                    proptest::prop_assert_eq!(hit.as_ref(), expected.as_slice());
+                } else {
+                    cache.insert_slice(&framed, &expected);
+                }
+
+                // Entry cap, byte cap, FIFO queue sync, and exact byte accounting invariants.
+                proptest::prop_assert!(cache.entries.len() <= max_entries);
+                proptest::prop_assert_eq!(cache.order.len(), cache.entries.len());
+                proptest::prop_assert!(cache.bytes_used <= max_bytes);
+                let accounted: usize = cache
+                    .entries
+                    .iter()
+                    .map(|(k, v)| WindowPredictionCache::entry_bytes(k.len(), v.len()))
+                    .sum();
+                proptest::prop_assert_eq!(cache.bytes_used, accounted);
+
+                // Every cached value matches fresh oracle computation.
+                for (k, v) in &cache.entries {
+                    let oracle = synthetic_window_oracle(k);
+                    proptest::prop_assert_eq!(v.as_ref(), oracle.as_slice());
+                }
+
+                // Single-token perturbation never collides with a different key's tags.
+                if framed.len() >= 3 {
+                    let mut perturbed = framed.clone();
+                    perturbed[1] = perturbed[1].wrapping_add(100);
+                    if let Some(hit) = cache.get(&perturbed) {
+                        let perturbed_oracle = synthetic_window_oracle(&perturbed);
+                        proptest::prop_assert_eq!(hit.as_ref(), perturbed_oracle.as_slice());
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn prop_classify_windows_cached_matches_uncached_across_multi_turn_evictions(
+            max_entries in 0usize..=6,
+            max_bytes in 0usize..=1024,
+            batch_size in 1usize..=5,
+            turns in proptest::collection::vec(
+                proptest::collection::vec(
+                    proptest::collection::vec(3u32..10u32, 1usize..=12),
+                    1..=8
+                ),
+                1..=5
+            ),
+        ) {
+            let cache = Mutex::new(WindowPredictionCache::new(max_entries, max_bytes));
+            let mut total_uncached_calls = 0usize;
+            let mut total_cached_calls = 0usize;
+
+            for turn_windows in &turns {
+                // Build synthetic ASCII texts where each token corresponds to a 3-byte word.
+                let texts_owned: Vec<String> = turn_windows
+                    .iter()
+                    .map(|toks| {
+                        toks.iter()
+                            .map(|t| format!("w{:02}", t % 100))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .collect();
+                let texts: Vec<&str> = texts_owned.iter().map(String::as_str).collect();
+
+                let mut flat = FlatWindows::default();
+                for (text_idx, toks) in turn_windows.iter().enumerate() {
+                    let mut framed = Vec::with_capacity(toks.len() + 2);
+                    let mut offsets = Vec::with_capacity(toks.len() + 2);
+                    framed.push(2);
+                    offsets.push((0, 0));
+                    for (i, &tok) in toks.iter().enumerate() {
+                        let start = i * 4;
+                        framed.push(tok);
+                        offsets.push((start, start + 3));
+                    }
+                    framed.push(1);
+                    offsets.push((0, 0));
+                    flat.push(text_idx, &framed, &offsets);
+                }
+
+                let mut uncached = vec![vec![]; texts.len()];
+                classify_windows(
+                    &flat.metas,
+                    &flat.ids,
+                    &flat.offsets,
+                    &texts,
+                    &mut uncached,
+                    batch_size,
+                    None,
+                    |batch, out| {
+                        for &ids in batch {
+                            total_uncached_calls += 1;
+                            out.push(&synthetic_window_oracle(ids));
+                        }
+                    },
+                )
+                .expect("uncached classify_windows");
+
+                let mut cached = vec![vec![]; texts.len()];
+                classify_windows(
+                    &flat.metas,
+                    &flat.ids,
+                    &flat.offsets,
+                    &texts,
+                    &mut cached,
+                    batch_size,
+                    Some(&cache),
+                    |batch, out| {
+                        for &ids in batch {
+                            total_cached_calls += 1;
+                            out.push(&synthetic_window_oracle(ids));
+                        }
+                    },
+                )
+                .expect("cached classify_windows");
+
+                proptest::prop_assert_eq!(cached, uncached);
+
+                let guard = cache.lock().expect("cache lock");
+                proptest::prop_assert!(guard.entries.len() <= max_entries);
+                proptest::prop_assert_eq!(guard.order.len(), guard.entries.len());
+                proptest::prop_assert!(guard.bytes_used <= max_bytes);
+                let accounted: usize = guard
+                    .entries
+                    .iter()
+                    .map(|(k, v)| WindowPredictionCache::entry_bytes(k.len(), v.len()))
+                    .sum();
+                proptest::prop_assert_eq!(guard.bytes_used, accounted);
+            }
+
+            proptest::prop_assert!(total_cached_calls <= total_uncached_calls);
+        }
+    }
 }

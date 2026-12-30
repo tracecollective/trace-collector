@@ -42,6 +42,9 @@ tokio-util = { version = "0.7", features = ["io"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
 zstd = "0.13"
 
+[dev-dependencies]
+proptest = "1"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 missing_debug_implementations = "warn"

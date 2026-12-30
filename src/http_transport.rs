@@ -241,12 +241,14 @@ impl HttpTransport for ReqwestTransport {
         })?;
 
         let status = resp.status().as_u16();
-        let mut resp_headers = BTreeMap::new();
-        for (k, v) in resp.headers() {
-            if let Ok(val) = v.to_str() {
-                resp_headers.insert(k.as_str().to_ascii_lowercase(), val.to_owned());
-            }
-        }
+        let resp_headers: BTreeMap<String, String> = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| {
+                let val = v.to_str().ok()?;
+                Some((k.as_str().to_ascii_lowercase(), val.to_owned()))
+            })
+            .collect();
         let body = resp
             .bytes()
             .await

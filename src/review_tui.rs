@@ -28,6 +28,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -174,17 +175,19 @@ impl ReviewEvent {
         if let Some(tool) = &self.tool_name {
             lines.push(format!("  tool_name: {tool}"));
         }
-        let raw_lines: Vec<&str> = if self.content.is_empty() {
-            vec![""]
-        } else {
-            self.content.lines().collect()
-        };
+        if self.content.is_empty() {
+            lines.push("    ".to_owned());
+            return lines;
+        }
         let red_re = redacted_regex();
         let omit_re = omitted_regex();
-        for raw_line in raw_lines {
+        let mut buf = String::new();
+        for raw_line in self.content.lines() {
             let has_marker = red_re.is_match(raw_line) || omit_re.is_match(raw_line);
             let prefix = if has_marker { "  ~ " } else { "    " };
-            lines.push(format!("{prefix}{raw_line}"));
+            buf.clear();
+            let _ = write!(buf, "{prefix}{raw_line}");
+            lines.push(buf.clone());
         }
         lines
     }
@@ -254,25 +257,32 @@ impl ReviewSession {
     #[must_use]
     pub fn amber_callouts(&self) -> Vec<String> {
         let mut callouts = Vec::new();
+        let mut buf = String::new();
+        let hold_prefix = if self.gitleaks_held {
+            "MANDATORY GITLEAKS HOLD"
+        } else {
+            "HELD"
+        };
         for reason in &self.hold_reasons {
-            let prefix = if self.gitleaks_held {
-                "MANDATORY GITLEAKS HOLD"
-            } else {
-                "HELD"
-            };
-            callouts.push(format!("[AMBER WARNING] {prefix}: {reason}"));
+            buf.clear();
+            let _ = write!(buf, "[AMBER WARNING] {hold_prefix}: {reason}");
+            callouts.push(buf.clone());
         }
         for item in &self.dismissed_findings {
-            callouts.push(format!(
+            buf.clear();
+            let _ = write!(
+                buf,
                 "[AMBER WARNING] Kept in clear (event #{}): {} — {}",
                 item.event_index, item.category, item.label
-            ));
+            );
+            callouts.push(buf.clone());
         }
         for ev in &self.events {
             for warn in &ev.amber_warnings {
-                let msg = format!("[AMBER WARNING] Event #{}: {warn}", ev.index);
-                if !callouts.contains(&msg) {
-                    callouts.push(msg);
+                buf.clear();
+                let _ = write!(buf, "[AMBER WARNING] Event #{}: {warn}", ev.index);
+                if !callouts.iter().any(|existing| existing == &buf) {
+                    callouts.push(buf.clone());
                 }
             }
         }
@@ -569,21 +579,26 @@ impl ReviewSession {
 
         let mut finding_counts = self.finding_counts.clone();
         let finding_counts_source = if finding_counts.is_empty() {
+            let mut label_counts = [0usize; crate::detector::EGEMMA_LABELS.len()];
             for marker in self.events.iter().flat_map(|event| &event.redactions) {
                 if let Some(code) = marker
                     .strip_prefix("[REDACTED:")
                     .and_then(|s| s.strip_suffix(']'))
-                    && crate::detector::EGEMMA_LABELS
+                    && let Some(idx) = crate::detector::EGEMMA_LABELS
                         .iter()
-                        .any(|l| l.as_code() == code)
+                        .position(|l| l.as_code() == code)
+                    && let Some(slot) = label_counts.get_mut(idx)
                 {
-                    if let Some(count) = finding_counts.get_mut(code) {
-                        *count += 1;
-                    } else {
-                        finding_counts.insert(code.to_owned(), 1);
-                    }
+                    *slot += 1;
                 }
             }
+            finding_counts.extend(
+                crate::detector::EGEMMA_LABELS
+                    .iter()
+                    .zip(label_counts)
+                    .filter(|(_, count)| *count > 0)
+                    .map(|(label, count)| (label.as_code().to_owned(), count)),
+            );
             "prepared_markers"
         } else {
             "local_report"
@@ -874,19 +889,22 @@ fn load_review_from_envelope_archive(archive_path: &Path) -> Result<ReviewSessio
             envelope_agent = Some(h.to_owned());
         }
         if let Some(arr) = env.get("omissions").and_then(Value::as_array) {
-            for item in arr {
-                if let (Some(cat), Some(cnt)) = (
-                    item.get("category").and_then(Value::as_str),
-                    item.get("count").and_then(Value::as_u64),
-                ) && cnt > 0
-                {
-                    let count = usize::try_from(cnt).unwrap_or(usize::MAX);
-                    omission_counts.insert(cat.to_owned(), count);
-                    if cat == "ignored_file" {
-                        hold_reasons.push("ignored_file_reference_omitted".to_owned());
-                    }
+            let mut ignored_file_holds = 0usize;
+            omission_counts.extend(arr.iter().filter_map(|item| {
+                let cat = item.get("category").and_then(Value::as_str)?;
+                let cnt = item.get("count").and_then(Value::as_u64)?;
+                if cnt == 0 {
+                    return None;
                 }
-            }
+                if cat == "ignored_file" {
+                    ignored_file_holds += 1;
+                }
+                Some((cat.to_owned(), usize::try_from(cnt).unwrap_or(usize::MAX)))
+            }));
+            hold_reasons.resize(
+                hold_reasons.len() + ignored_file_holds,
+                "ignored_file_reference_omitted".to_owned(),
+            );
         }
     }
 
@@ -1185,14 +1203,21 @@ fn parse_events_from_prepared(
     gitleaks_held: bool,
 ) -> (String, Vec<ReviewEvent>) {
     let mut dismissed_by_event: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut dismissed_buf = String::new();
     for item in dismissed {
+        dismissed_buf.clear();
+        let _ = write!(
+            dismissed_buf,
+            "kept-in-clear ({}: {})",
+            item.category, item.label
+        );
         dismissed_by_event
             .entry(item.event_index)
             .or_default()
-            .push(format!("kept-in-clear ({}: {})", item.category, item.label));
+            .push(dismissed_buf.clone());
     }
 
-    let mut agent = "unknown".to_owned();
+    let mut detected_harness = crate::discover::Harness::Unknown;
     let mut events = Vec::new();
     let red_re = redacted_regex();
     let omit_re = omitted_regex();
@@ -1202,57 +1227,89 @@ fn parse_events_from_prepared(
         if trimmed.is_empty() {
             continue;
         }
-        let parsed: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => {
-                events.push(ReviewEvent {
-                    index: idx,
-                    role: "raw".to_owned(),
-                    kind: "line".to_owned(),
-                    tool_name: None,
-                    content: trimmed.to_owned(),
-                    redactions: find_matches(red_re, trimmed),
-                    omissions: find_matches(omit_re, trimmed),
-                    amber_warnings: dismissed_by_event.get(&idx).cloned().unwrap_or_default(),
-                    mandatory_hold: gitleaks_held,
-                });
-                continue;
-            }
-        };
-
-        if agent == "unknown" {
-            let detected = crate::discover::detect_harness_from_value(&parsed);
-            if detected != crate::discover::Harness::Unknown {
-                agent = detected.as_str().to_owned();
-            }
+        let (event, harness) = parse_prepared_event_line(
+            idx,
+            trimmed,
+            red_re,
+            omit_re,
+            &dismissed_by_event,
+            gitleaks_held,
+            detected_harness == crate::discover::Harness::Unknown,
+        );
+        if let Some(h) = harness {
+            detected_harness = h;
         }
+        events.push(event);
+    }
 
-        let role = parsed
-            .get("role")
-            .or_else(|| parsed.pointer("/message/role"))
-            .or_else(|| parsed.pointer("/payload/role"))
-            .and_then(Value::as_str)
-            .unwrap_or("event")
-            .to_owned();
-        let kind = parsed
-            .get("type")
-            .or_else(|| parsed.get("kind"))
-            .and_then(Value::as_str)
-            .unwrap_or("record")
-            .to_owned();
-        let tool_name = parsed
-            .get("tool_name")
-            .or_else(|| parsed.pointer("/payload/name"))
-            .or_else(|| parsed.pointer("/message/toolName"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let content = extract_display_content(&parsed, trimmed);
-        // The preview selects one display field. Include markers in sibling
-        // metadata and nested tool arguments too, without displaying their values.
-        let redactions = find_matches(red_re, trimmed);
-        let omissions = find_matches(omit_re, trimmed);
+    let agent = if detected_harness == crate::discover::Harness::Unknown {
+        "unknown".to_owned()
+    } else {
+        detected_harness.as_str().to_owned()
+    };
+    (agent, events)
+}
 
-        events.push(ReviewEvent {
+fn parse_prepared_event_line(
+    idx: usize,
+    trimmed: &str,
+    red_re: &Regex,
+    omit_re: &Regex,
+    dismissed_by_event: &BTreeMap<usize, Vec<String>>,
+    gitleaks_held: bool,
+    detect_harness: bool,
+) -> (ReviewEvent, Option<crate::discover::Harness>) {
+    let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+        return (
+            ReviewEvent {
+                index: idx,
+                role: "raw".to_owned(),
+                kind: "line".to_owned(),
+                tool_name: None,
+                content: trimmed.to_owned(),
+                redactions: find_matches(red_re, trimmed),
+                omissions: find_matches(omit_re, trimmed),
+                amber_warnings: dismissed_by_event.get(&idx).cloned().unwrap_or_default(),
+                mandatory_hold: gitleaks_held,
+            },
+            None,
+        );
+    };
+
+    let harness = if detect_harness {
+        let detected = crate::discover::detect_harness_from_value(&parsed);
+        (detected != crate::discover::Harness::Unknown).then_some(detected)
+    } else {
+        None
+    };
+
+    let role = parsed
+        .get("role")
+        .or_else(|| parsed.pointer("/message/role"))
+        .or_else(|| parsed.pointer("/payload/role"))
+        .and_then(Value::as_str)
+        .unwrap_or("event")
+        .to_owned();
+    let kind = parsed
+        .get("type")
+        .or_else(|| parsed.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("record")
+        .to_owned();
+    let tool_name = parsed
+        .get("tool_name")
+        .or_else(|| parsed.pointer("/payload/name"))
+        .or_else(|| parsed.pointer("/message/toolName"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let content = extract_display_content(&parsed, trimmed);
+    // The preview selects one display field. Include markers in sibling
+    // metadata and nested tool arguments too, without displaying their values.
+    let redactions = find_matches(red_re, trimmed);
+    let omissions = find_matches(omit_re, trimmed);
+
+    (
+        ReviewEvent {
             index: idx,
             role,
             kind,
@@ -1262,10 +1319,9 @@ fn parse_events_from_prepared(
             omissions,
             amber_warnings: dismissed_by_event.get(&idx).cloned().unwrap_or_default(),
             mandatory_hold: gitleaks_held,
-        });
-    }
-
-    (agent, events)
+        },
+        harness,
+    )
 }
 
 fn extract_display_content(val: &Value, fallback: &str) -> String {

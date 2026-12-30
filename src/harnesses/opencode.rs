@@ -14,6 +14,7 @@ use crate::provenance::AllowRoots;
 use base64::Engine as _;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fs;
@@ -552,6 +553,24 @@ fn extract_v1_messages(
             hint: "verify OpenCode SQLite database integrity".to_owned(),
         })?;
 
+    let session_cwd_str = session_cwd.to_string_lossy();
+    let mut p_stmt = if has_part {
+        Some(
+            conn.prepare(
+                "SELECT data FROM part \
+                 WHERE message_id = ?1 AND session_id = ?2 \
+                 ORDER BY time_created, id",
+            )
+            .map_err(|e| CollectorError::InvalidInput {
+                message: format!("failed to prepare OpenCode `part` query: {e}"),
+                hint: "verify OpenCode SQLite database integrity".to_owned(),
+            })?,
+        )
+    } else {
+        None
+    };
+    let mut parts: Vec<Value> = Vec::new();
+
     while let Some(row) = rows.next().map_err(|e| CollectorError::InvalidInput {
         message: format!("failed to read OpenCode v1 message row: {e}"),
         hint: "verify OpenCode SQLite database integrity".to_owned(),
@@ -569,21 +588,10 @@ fn extract_v1_messages(
         let role = data_val
             .get("role")
             .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned();
+            .unwrap_or("unknown");
 
-        let mut parts: Vec<Value> = Vec::new();
-        if has_part {
-            let mut p_stmt = conn
-                .prepare(
-                    "SELECT data FROM part \
-                     WHERE message_id = ?1 AND session_id = ?2 \
-                     ORDER BY time_created, id",
-                )
-                .map_err(|e| CollectorError::InvalidInput {
-                    message: format!("failed to prepare OpenCode `part` query: {e}"),
-                    hint: "verify OpenCode SQLite database integrity".to_owned(),
-                })?;
+        parts.clear();
+        if let Some(p_stmt) = p_stmt.as_mut() {
             let mut p_rows =
                 p_stmt
                     .query([&msg_id, sid])
@@ -603,23 +611,34 @@ fn extract_v1_messages(
             }
         }
 
-        let mut record = Map::new();
-        record.insert("type".to_owned(), Value::String("message".to_owned()));
-        record.insert("harness".to_owned(), Value::String("opencode".to_owned()));
-        record.insert("session_id".to_owned(), Value::String(sid.to_owned()));
-        record.insert("id".to_owned(), Value::String(msg_id));
-        record.insert("role".to_owned(), Value::String(role));
-        record.insert(
-            "cwd".to_owned(),
-            Value::String(session_cwd.to_string_lossy().into_owned()),
-        );
-        record.insert("time_created".to_owned(), Value::from(time_created));
-        record.insert("data".to_owned(), data_val);
-        if !parts.is_empty() {
-            record.insert("parts".to_owned(), Value::Array(parts));
-        }
-        lines.push(serde_json::to_string(&Value::Object(record))?);
+        let rec = OpenCodeV1MessageRecord {
+            cwd: session_cwd_str.as_ref(),
+            data: &data_val,
+            harness: "opencode",
+            id: &msg_id,
+            parts: &parts,
+            role,
+            session_id: sid,
+            time_created,
+            record_type: "message",
+        };
+        lines.push(serde_json::to_string(&rec)?);
     }
 
     Ok(())
+}
+
+#[derive(Serialize)]
+struct OpenCodeV1MessageRecord<'a> {
+    cwd: &'a str,
+    data: &'a Value,
+    harness: &'static str,
+    id: &'a str,
+    #[serde(skip_serializing_if = "<[Value]>::is_empty")]
+    parts: &'a [Value],
+    role: &'a str,
+    session_id: &'a str,
+    time_created: i64,
+    #[serde(rename = "type")]
+    record_type: &'static str,
 }

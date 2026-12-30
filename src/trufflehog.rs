@@ -149,15 +149,19 @@ pub fn probe_trufflehog_with_bin(explicit_bin: Option<&Path>) -> TrufflehogStatu
     }
 
     let expected_banner = format!("trufflehog {PINNED_VERSION}");
-    let mut mismatch: Option<(PathBuf, String)> = None;
+    let ready_detail = format!("ready (pinned {PINNED_VERSION})");
+    let mut combined = String::new();
+    let mut mismatch_path: Option<PathBuf> = None;
+    let mut mismatch_version = String::new();
 
     for candidate in candidates {
         if let Ok(output) = Command::new(&candidate).arg("--version").output()
             && output.status.success()
         {
-            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-            combined.push_str(&String::from_utf8_lossy(&output.stderr));
-            let declared = combined.trim().to_owned();
+            combined.clear();
+            append_utf8_lossy(&mut combined, &output.stdout);
+            append_utf8_lossy(&mut combined, &output.stderr);
+            let declared = combined.trim();
             if declared.is_empty() {
                 continue;
             }
@@ -168,16 +172,19 @@ pub fn probe_trufflehog_with_bin(explicit_bin: Option<&Path>) -> TrufflehogStatu
                     pinned_version: PINNED_VERSION,
                     version_matches: true,
                     binary_path: Some(resolved),
-                    version: Some(declared),
+                    version: Some(expected_banner),
                     required_for_profile: "standard",
-                    detail: format!("ready (pinned {PINNED_VERSION})"),
+                    detail: ready_detail,
                 };
             }
-            if mismatch.is_none() {
-                mismatch = Some((resolved, declared));
+            if mismatch_path.is_none() {
+                mismatch_path = Some(resolved);
+                mismatch_version.push_str(declared);
             }
         }
     }
+
+    let mismatch = mismatch_path.map(|path| (path, mismatch_version));
 
     if let Some((path, found_version)) = mismatch {
         return TrufflehogStatus {
@@ -203,6 +210,15 @@ pub fn probe_trufflehog_with_bin(explicit_bin: Option<&Path>) -> TrufflehogStatu
         detail: format!(
             "trufflehog binary not found (optional for `core`, required for `standard` profile; expected {PINNED_VERSION})"
         ),
+    }
+}
+
+fn append_utf8_lossy(buf: &mut String, bytes: &[u8]) {
+    for chunk in bytes.utf8_chunks() {
+        buf.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            buf.push('\u{FFFD}');
+        }
     }
 }
 

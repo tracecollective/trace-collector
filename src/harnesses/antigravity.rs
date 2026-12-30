@@ -252,14 +252,21 @@ fn inspect_antigravity_file(
 ) -> Result<AntigravityMeta, CollectorError> {
     let size_bytes = fs::metadata(path).map_or(0, |m| m.len());
     let file = File::open(path).map_err(|e| CollectorError::io(path, e))?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
 
     let mut all_cwds: Vec<PathBuf> = Vec::new();
-    let mut session_id: Option<String> = None;
+    let mut session_id_buf = String::new();
+    let mut line = String::new();
     let mut record_count = 0usize;
 
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|e| CollectorError::io(path, e))?;
+    loop {
+        line.clear();
+        let bytes = reader
+            .read_line(&mut line)
+            .map_err(|e| CollectorError::io(path, e))?;
+        if bytes == 0 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -273,13 +280,15 @@ fn inspect_antigravity_file(
                     all_cwds.push(candidate);
                 }
             }
-            if session_id.is_none()
+            if session_id_buf.is_empty()
                 && let Some(id) = extract_antigravity_session_id(&val)
             {
-                session_id = Some(id.to_owned());
+                session_id_buf.push_str(id);
             }
         }
     }
+
+    let mut session_id = (!session_id_buf.is_empty()).then_some(session_id_buf);
 
     // Derive fallback session_id from parent brain/<conversation-id> directory if needed.
     if session_id.is_none() {

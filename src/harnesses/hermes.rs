@@ -13,8 +13,11 @@ use crate::provenance::AllowRoots;
 use base64::Engine as _;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -206,19 +209,24 @@ pub fn discover_hermes_sessions(
         hint: "verify Hermes SQLite database integrity".to_owned(),
     })?;
 
+    let mut sid_buf = String::new();
     while let Some(row) = rows.next().map_err(|e| CollectorError::InvalidInput {
         message: format!("failed to iterate Hermes `sessions`: {e}"),
         hint: "verify Hermes SQLite database integrity".to_owned(),
     })? {
         result.scanned += 1;
-        let map = row_to_map(row, &col_names)?;
-        let Some(session_id) = map.get("id").and_then(|v| match v {
-            Value::String(s) if !s.is_empty() => Some(s.clone()),
-            Value::Number(n) => Some(n.to_string()),
-            _ => None,
-        }) else {
-            result.skipped_outside_roots += 1;
-            continue;
+        let mut map = row_to_map(row, &col_names)?;
+        let session_id = match map.get_mut("id") {
+            Some(Value::String(s)) if !s.is_empty() => std::mem::take(s),
+            Some(Value::Number(n)) => {
+                sid_buf.clear();
+                let _ = write!(sid_buf, "{n}");
+                sid_buf.clone()
+            }
+            _ => {
+                result.skipped_outside_roots += 1;
+                continue;
+            }
         };
         let cwds = extract_cwds_from_row(&map);
         let Some(cwd) = cwds.first().cloned() else {
@@ -367,15 +375,17 @@ pub fn extract_hermes_session_jsonl(
         }
     }
 
-    let mut lines: Vec<String> = Vec::new();
+    let session_cwd_str = session_cwd.to_string_lossy();
+    let mut out: Vec<u8> = Vec::new();
     let header_record = json!({
         "type": "hermes_session",
         "harness": "hermes",
         "session_id": sid,
-        "cwd": session_cwd.to_string_lossy(),
+        "cwd": session_cwd_str.as_ref(),
         "session": Value::Object(session_map),
     });
-    lines.push(serde_json::to_string(&header_record)?);
+    serde_json::to_writer(&mut out, &header_record)?;
+    out.push(b'\n');
 
     // 2. Fetch ONLY messages for this session_id, enforcing per-row cwd isolation if present.
     let mut m_stmt = conn
@@ -401,32 +411,75 @@ pub fn extract_hermes_session_jsonl(
         hint: "verify Hermes SQLite database integrity".to_owned(),
     })? {
         let msg_map = row_to_map(row, &m_col_names)?;
-        for row_cwd in extract_cwds_from_row(&msg_map) {
-            if !allow_roots.contains(&row_cwd) {
-                return Err(CollectorError::SafetyBlock {
-                    code: "outside_allow_roots",
-                    message: format!(
-                        "Hermes message row in session `{sid}` references cwd '{}' outside --allow-root",
-                        row_cwd.display()
-                    ),
-                    hint: "refusing mixed-project rows from Hermes SQLite database".to_owned(),
-                });
-            }
+        if let Some(bad_cwd) = extract_cwds_from_row(&msg_map)
+            .into_iter()
+            .find(|row_cwd| !allow_roots.contains(row_cwd))
+        {
+            return Err(hermes_outside_allow_roots_err(sid, &bad_cwd));
         }
-        let mut record = Map::new();
-        record.insert("type".to_owned(), Value::String("message".to_owned()));
-        record.insert("harness".to_owned(), Value::String("hermes".to_owned()));
-        record.insert("session_id".to_owned(), Value::String(sid.to_owned()));
-        record.insert(
-            "cwd".to_owned(),
-            Value::String(session_cwd.to_string_lossy().into_owned()),
-        );
-        for (k, v) in msg_map {
-            record.entry(k).or_insert(v);
-        }
-        lines.push(serde_json::to_string(&Value::Object(record))?);
+        let rec = HermesMessageRecord {
+            cwd: session_cwd_str.as_ref(),
+            session_id: sid,
+            fields: &msg_map,
+        };
+        serde_json::to_writer(&mut out, &rec)?;
+        out.push(b'\n');
     }
 
-    lines.push(String::new());
-    Ok(lines.join("\n"))
+    Ok(String::from_utf8(out)
+        .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned()))
+}
+
+#[cold]
+fn hermes_outside_allow_roots_err(sid: &str, row_cwd: &Path) -> CollectorError {
+    CollectorError::SafetyBlock {
+        code: "outside_allow_roots",
+        message: format!(
+            "Hermes message row in session `{sid}` references cwd '{}' outside --allow-root",
+            row_cwd.display()
+        ),
+        hint: "refusing mixed-project rows from Hermes SQLite database".to_owned(),
+    }
+}
+
+struct HermesMessageRecord<'a> {
+    cwd: &'a str,
+    session_id: &'a str,
+    fields: &'a Map<String, Value>,
+}
+
+impl Serialize for HermesMessageRecord<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let fixed: [(&str, &str); 4] = [
+            ("cwd", self.cwd),
+            ("harness", "hermes"),
+            ("session_id", self.session_id),
+            ("type", "message"),
+        ];
+        let mut map = serializer.serialize_map(None)?;
+        let mut fixed_idx = 0usize;
+        for (k, v) in self.fields {
+            while let Some(&(fk, fv)) = fixed.get(fixed_idx) {
+                if fk < k.as_str() {
+                    map.serialize_entry(fk, fv)?;
+                    fixed_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(&(fk, fv)) = fixed.get(fixed_idx)
+                && fk == k.as_str()
+            {
+                map.serialize_entry(fk, fv)?;
+                fixed_idx += 1;
+                continue;
+            }
+            map.serialize_entry(k, v)?;
+        }
+        while let Some(&(fk, fv)) = fixed.get(fixed_idx) {
+            map.serialize_entry(fk, fv)?;
+            fixed_idx += 1;
+        }
+        map.end()
+    }
 }

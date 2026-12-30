@@ -125,20 +125,30 @@ pub fn probe_gitleaks() -> GitleaksStatus {
         }
     }
 
+    let mut matched: Option<(PathBuf, Vec<u8>)> = None;
     for candidate in candidates {
         if let Ok(output) = Command::new(&candidate).arg("version").output()
             && output.status.success()
         {
-            let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            if !version.is_empty() {
-                let resolved = resolve_executable(&candidate);
-                return GitleaksStatus {
-                    available: true,
-                    binary_path: Some(resolved),
-                    version: Some(version),
-                    detail: "ready".to_owned(),
-                };
+            let non_empty = std::str::from_utf8(&output.stdout)
+                .map_or(!output.stdout.is_empty(), |s| !s.trim().is_empty());
+            if non_empty {
+                matched = Some((candidate, output.stdout));
+                break;
             }
+        }
+    }
+
+    if let Some((candidate, stdout)) = matched {
+        let version = String::from_utf8_lossy(&stdout).trim().to_owned();
+        if !version.is_empty() {
+            let resolved = resolve_executable(&candidate);
+            return GitleaksStatus {
+                available: true,
+                binary_path: Some(resolved),
+                version: Some(version),
+                detail: "ready".to_owned(),
+            };
         }
     }
 

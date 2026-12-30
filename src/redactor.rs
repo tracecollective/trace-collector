@@ -197,7 +197,7 @@ fn parse_validate_chunk(
     let mut record_count = 0usize;
     let mut harness = Harness::Unknown;
     let mut session_cwd: Option<PathBuf> = None;
-    let mut antigravity_session_id: Option<String> = None;
+    let mut antigravity_session_id = String::new();
     let mut allowed_raw_cache: HashSet<String> = HashSet::new();
     let mut ptr_buf = String::with_capacity(128);
 
@@ -207,22 +207,15 @@ fn parse_validate_chunk(
             continue;
         }
         let idx = first_line_idx + local_idx;
-        let val: Value =
-            serde_json::from_str(trimmed).map_err(|e| CollectorError::InvalidInput {
-                message: format!(
-                    "malformed JSON at {}:{}: {e}",
-                    source_path.display(),
-                    idx + 1
-                ),
-                hint: "ensure --source points to a valid UTF-8 JSONL trace file".to_owned(),
-            })?;
+        let val: Value = serde_json::from_str(trimmed)
+            .map_err(|e| malformed_json_err(source_path, idx + 1, e))?;
         if harness == Harness::Unknown {
             harness = detect_harness_from_value(&val);
         }
-        if antigravity_session_id.is_none()
+        if antigravity_session_id.is_empty()
             && let Some(id) = crate::harnesses::antigravity::extract_antigravity_session_id(&val)
         {
-            antigravity_session_id = Some(id.to_owned());
+            antigravity_session_id.push_str(id);
         }
 
         ptr_buf.clear();
@@ -235,29 +228,12 @@ fn parse_validate_chunk(
             let cwd = crate::provenance::normalize_workspace_path_for_check(raw_ws);
             // Enforce allow_roots on EVERY explicit workspace/directory path on EVERY record.
             if !allow_roots.contains(&cwd) {
-                let hint = if crate::provenance::is_non_local_or_invalid_uri(&cwd) {
-                    "only local filesystem paths and local file:// URIs inside --allow-root are allowed"
-                        .to_owned()
-                } else {
-                    format!(
-                        "pass --allow-root {} if you intentionally want to prepare this project's trace",
-                        cwd.display()
-                    )
-                };
-                return Err(CollectorError::SafetyBlock {
-                    code: "outside_allow_roots",
-                    message: format!(
-                        "record {} workspace path '{}' is outside --allow-root",
-                        idx + 1,
-                        cwd.display()
-                    ),
-                    hint,
-                });
+                return Err(outside_allow_roots_err(Some(idx + 1), &cwd));
             }
             if allowed_raw_cache.len() < MAX_ALLOWED_PATH_CACHE_ENTRIES
                 && !allowed_raw_cache.contains(raw_ws)
             {
-                allowed_raw_cache.insert(raw_ws.to_owned());
+                allowed_raw_cache.insert(String::from(raw_ws));
             }
             if session_cwd.is_none() {
                 session_cwd = Some(cwd);
@@ -276,8 +252,53 @@ fn parse_validate_chunk(
         record_count,
         harness,
         session_cwd,
-        antigravity_session_id,
+        antigravity_session_id: (!antigravity_session_id.is_empty())
+            .then_some(antigravity_session_id),
     })
+}
+
+#[cold]
+fn malformed_json_err(
+    source_path: &Path,
+    line_no: usize,
+    err: serde_json::Error,
+) -> CollectorError {
+    CollectorError::InvalidInput {
+        message: format!(
+            "malformed JSON at {}:{line_no}: {err}",
+            source_path.display()
+        ),
+        hint: "ensure --source points to a valid UTF-8 JSONL trace file".to_owned(),
+    }
+}
+
+#[cold]
+fn outside_allow_roots_err(record_no: Option<usize>, cwd: &Path) -> CollectorError {
+    let hint = if crate::provenance::is_non_local_or_invalid_uri(cwd) {
+        "only local filesystem paths and local file:// URIs inside --allow-root are allowed"
+            .to_owned()
+    } else {
+        format!(
+            "pass --allow-root {} if you intentionally want to prepare this project's trace",
+            cwd.display()
+        )
+    };
+    let message = if let Some(no) = record_no {
+        format!(
+            "record {no} workspace path '{}' is outside --allow-root",
+            cwd.display()
+        )
+    } else {
+        format!(
+            "session workspace path '{}' is outside --allow-root",
+            cwd.display()
+        )
+    };
+    CollectorError::SafetyBlock {
+        code: "outside_allow_roots",
+        message,
+        hint,
+    }
 }
 
 /// Parse a JSONL trace and enforce `--allow-root` across every explicit
@@ -399,26 +420,8 @@ fn parse_and_validate_allow_roots_impl(
             source_path,
             antigravity_session_id.as_deref(),
         );
-        for candidate in &candidates {
-            if !allow_roots.contains(candidate) {
-                let hint = if crate::provenance::is_non_local_or_invalid_uri(candidate) {
-                    "only local filesystem paths and local file:// URIs inside --allow-root are allowed"
-                        .to_owned()
-                } else {
-                    format!(
-                        "pass --allow-root {} if you intentionally want to prepare this project's trace",
-                        candidate.display()
-                    )
-                };
-                return Err(CollectorError::SafetyBlock {
-                    code: "outside_allow_roots",
-                    message: format!(
-                        "session workspace path '{}' is outside --allow-root",
-                        candidate.display()
-                    ),
-                    hint,
-                });
-            }
+        if let Some(candidate) = candidates.iter().find(|c| !allow_roots.contains(c)) {
+            return Err(outside_allow_roots_err(None, candidate));
         }
         if session_cwd.is_none()
             && let Some(first) = candidates.into_iter().next()
@@ -640,23 +643,10 @@ pub fn assess_jsonl(
                 )
                 && !omit
             {
-                replacement = Some(label.placeholder().to_owned());
-                let cat = label.omission_category();
-                if let Some(cnt) = omissions.get_mut(cat) {
-                    *cnt += 1;
-                } else {
-                    omissions.insert(cat.to_owned(), 1);
-                }
+                replacement = Some(String::from(label.placeholder()));
+                increment_omission(&mut omissions, label.omission_category());
                 if let Some(rec_mods) = per_record_modifications.get_mut(num.rec_idx) {
-                    rec_mods.insert(
-                        num.atif_pointer.clone(),
-                        FieldModification {
-                            strategy: "masked",
-                            reason: label.atif_reason(),
-                            code: label.as_code().to_owned(),
-                            count: 1,
-                        },
-                    );
+                    insert_masked_modification(rec_mods, num.atif_pointer.clone(), label);
                 }
             }
         }
@@ -850,29 +840,8 @@ pub fn assess_jsonl(
             continue;
         };
         for span in &final_spans {
-            let cat = span.label.omission_category();
-            if let Some(cnt) = omissions.get_mut(cat) {
-                *cnt += 1;
-            } else {
-                omissions.insert(cat.to_owned(), 1);
-            }
-            if let Some(entry) = rec_mods.get_mut(atif_ptr) {
-                entry.count += 1;
-                if span.label.is_secret() {
-                    entry.reason = "secret";
-                    entry.code = span.label.as_code().to_owned();
-                }
-            } else {
-                rec_mods.insert(
-                    atif_ptr.to_owned(),
-                    FieldModification {
-                        strategy: "masked",
-                        reason: span.label.atif_reason(),
-                        code: span.label.as_code().to_owned(),
-                        count: 1,
-                    },
-                );
-            }
+            increment_omission(&mut omissions, span.label.omission_category());
+            record_masked_span(rec_mods, atif_ptr, span.label);
         }
     }
 
@@ -886,23 +855,26 @@ pub fn assess_jsonl(
     drop(leaves);
 
     // Pass 4: Re-serialize modified nested JSON-in-string documents from innermost to outermost.
-    for idx in (0..nested_docs.len()).rev() {
-        if !nested_docs[idx].modified {
+    while let Some(doc) = nested_docs.pop() {
+        if !doc.modified {
             continue;
         }
-        let serialized = serde_json::to_string(&nested_docs[idx].value)?;
-        let parent = nested_docs[idx].parent;
-        let parent_ptr = nested_docs[idx].parent_pointer.clone();
-        match parent {
+        let serialized = serde_json::to_string(&doc.value)?;
+        match doc.parent {
             LeafTarget::Record(r_idx) => {
-                if let Some(slot) = records[r_idx].pointer_mut(&parent_ptr) {
+                if let Some(slot) = records
+                    .get_mut(r_idx)
+                    .and_then(|rec| rec.pointer_mut(&doc.parent_pointer))
+                {
                     *slot = Value::String(serialized);
                 }
             }
             LeafTarget::Nested(p_idx) => {
-                if let Some(slot) = nested_docs[p_idx].value.pointer_mut(&parent_ptr) {
+                if let Some(parent_doc) = nested_docs.get_mut(p_idx)
+                    && let Some(slot) = parent_doc.value.pointer_mut(&doc.parent_pointer)
+                {
                     *slot = Value::String(serialized);
-                    nested_docs[p_idx].modified = true;
+                    parent_doc.modified = true;
                 }
             }
         }
@@ -1151,12 +1123,53 @@ fn compute_locked_secret_spans_parallel(unique_slices: &[&str]) -> crate::detect
     out
 }
 
+fn increment_omission(omissions: &mut BTreeMap<String, usize>, category: &'static str) {
+    if let Some(cnt) = omissions.get_mut(category) {
+        *cnt += 1;
+    } else {
+        omissions.insert(category.to_owned(), 1);
+    }
+}
+
+fn insert_masked_modification(
+    rec_mods: &mut BTreeMap<String, FieldModification>,
+    atif_ptr: String,
+    label: SpanLabel,
+) {
+    rec_mods.insert(
+        atif_ptr,
+        FieldModification {
+            strategy: "masked",
+            reason: label.atif_reason(),
+            code: label.as_code().to_owned(),
+            count: 1,
+        },
+    );
+}
+
+fn record_masked_span(
+    rec_mods: &mut BTreeMap<String, FieldModification>,
+    atif_ptr: &str,
+    label: SpanLabel,
+) {
+    if let Some(entry) = rec_mods.get_mut(atif_ptr) {
+        entry.count += 1;
+        if label.is_secret() {
+            entry.reason = "secret";
+            entry.code.clear();
+            entry.code.push_str(label.as_code());
+        }
+    } else {
+        insert_masked_modification(rec_mods, atif_ptr.to_owned(), label);
+    }
+}
+
 fn omit_context(
     omissions: &mut BTreeMap<String, usize>,
     modifications: &mut BTreeMap<String, FieldModification>,
     pointer: &str,
 ) -> String {
-    *omissions.entry("private_context".to_owned()).or_default() += 1;
+    increment_omission(omissions, "private_context");
     modifications.insert(
         pointer.to_owned(),
         FieldModification {
@@ -1233,30 +1246,34 @@ fn walk_collect(
 
             if has_ignored_file {
                 *ctx.held_for_review = true;
+                let omitted_val = Value::String("[OMITTED:ignored_file]".to_owned());
+                let ignored_mod = FieldModification {
+                    strategy: "omitted",
+                    reason: "policy",
+                    code: "IGNORED_FILE".to_owned(),
+                    count: 1,
+                };
+                let mut omitted_count = 0usize;
                 for content_key in ["content", "file_content", "output", "result", "text"] {
                     if let Some(v) = map.get_mut(content_key)
                         && !v.is_null()
                     {
-                        *v = Value::String("[OMITTED:ignored_file]".to_owned());
+                        *v = omitted_val.clone();
                         mutated = true;
-                        if let Some(cnt) = ctx.omissions.get_mut("ignored_file") {
-                            *cnt += 1;
-                        } else {
-                            ctx.omissions.insert("ignored_file".to_owned(), 1);
-                        }
+                        omitted_count += 1;
                         let atif_len = atif_buf.len();
                         push_pointer_token(atif_buf, content_key);
                         let child_atif = atif_buf.clone();
                         atif_buf.truncate(atif_len);
-                        ctx.modifications.insert(
-                            child_atif,
-                            FieldModification {
-                                strategy: "omitted",
-                                reason: "policy",
-                                code: "IGNORED_FILE".to_owned(),
-                                count: 1,
-                            },
-                        );
+                        ctx.modifications.insert(child_atif, ignored_mod.clone());
+                    }
+                }
+                if omitted_count > 0 {
+                    if let Some(cnt) = ctx.omissions.get_mut("ignored_file") {
+                        *cnt += omitted_count;
+                    } else {
+                        ctx.omissions
+                            .insert("ignored_file".to_owned(), omitted_count);
                     }
                 }
             }

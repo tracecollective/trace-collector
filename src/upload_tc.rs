@@ -22,6 +22,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -813,62 +814,45 @@ async fn upload_tier2b_multipart(
     let shared_state = Arc::new(Mutex::new(resume_state.clone()));
     let mut join_set: JoinSet<Result<(), (bool, CollectorError)>> = JoinSet::new();
 
+    let content_length_key = "Content-Length".to_owned();
+    let content_sha256_key = "x-amz-content-sha256".to_owned();
+    let mut len_buf = String::with_capacity(20);
     for part in presigned_parts {
         if !part.method.eq_ignore_ascii_case("PUT") {
-            return Err(CollectorError::Network {
-                code: "tc_tier2b_invalid_method",
-                message: format!(
-                    "expected PUT for presigned UploadPart {}, got `{}`",
-                    part.part_number, part.method
-                ),
-                hint: "inspect Trace Collective server upload init response".to_owned(),
-            });
+            return Err(tier2b_invalid_method_err(part.part_number, &part.method));
         }
         if part.part_number == 0 || part.part_number > total_parts {
-            return Err(CollectorError::Network {
-                code: "tc_tier2b_invalid_part_number",
-                message: format!(
-                    "server returned out-of-range part_number {} (total_parts = {total_parts})",
-                    part.part_number
-                ),
-                hint: "inspect Trace Collective server upload init response".to_owned(),
-            });
+            return Err(tier2b_invalid_part_number_err(
+                part.part_number,
+                total_parts,
+            ));
         }
         crate::fs_util::validate_presigned_url_scheme(&part.url)?;
         let part_idx = part.part_number - 1;
         let offset = part_idx as u64 * part_size;
         let len = (envelope.compressed_bytes - offset).min(part_size);
         let Some(expected_sha) = part_sha256s.get(part_idx) else {
-            return Err(CollectorError::Network {
-                code: "tc_tier2b_invalid_part_number",
-                message: format!(
-                    "server returned out-of-range part_number {} (total_parts = {total_parts})",
-                    part.part_number
-                ),
-                hint: "inspect Trace Collective server upload init response".to_owned(),
-            });
+            return Err(tier2b_invalid_part_number_err(
+                part.part_number,
+                total_parts,
+            ));
         };
 
         // Critical R2 invariant (TC-SPEC-002 §2.1): UploadPart MUST sign Content-Length
         // + x-amz-content-sha256 and MUST NEVER send x-amz-checksum-sha256 (R2 501)
         // or Authorization.
         if has_header_ci(&part.required_headers, "x-amz-checksum-sha256") {
-            return Err(CollectorError::SafetyBlock {
-                code: "r2_upload_part_forbidden_checksum_header",
-                message: format!(
-                    "refusing to send x-amz-checksum-sha256 on Tier 2b UploadPart {} (triggers Cloudflare R2 501 NotImplemented)",
-                    part.part_number
-                ),
-                hint: "Tier 2b UploadPart must sign x-amz-content-sha256 instead of x-amz-checksum-sha256".to_owned(),
-            });
+            return Err(tier2b_forbidden_checksum_header_err(part.part_number));
         }
 
         let mut headers = sanitize_presigned_headers(&part.required_headers)?;
         if !headers.contains_key("Content-Length") {
-            headers.insert("Content-Length".to_owned(), len.to_string());
+            len_buf.clear();
+            let _ = write!(len_buf, "{len}");
+            headers.insert(content_length_key.clone(), len_buf.clone());
         }
         if !headers.contains_key("x-amz-content-sha256") {
-            headers.insert("x-amz-content-sha256".to_owned(), expected_sha.clone());
+            headers.insert(content_sha256_key.clone(), expected_sha.clone());
         }
 
         let req = HttpRequest {
@@ -888,66 +872,17 @@ async fn upload_tier2b_multipart(
         let state_path_clone = state_path.clone();
         let cfg_clone = config.clone();
         let part_number = part.part_number;
-
         let expected_sha = expected_sha.clone();
-        join_set.spawn(async move {
-            let _permit = sem_clone.acquire_owned().await.map_err(|_| {
-                (
-                    false,
-                    CollectorError::Network {
-                        code: "semaphore_closed",
-                        message: "upload concurrency semaphore closed unexpectedly".to_owned(),
-                        hint: "retry `submit`".to_owned(),
-                    },
-                )
-            })?;
-
-            let resp = send_with_retries(&transport_clone, req, &cfg_clone)
-                .await
-                .map_err(|e| (true, e))?;
-
-            if !(200..300).contains(&resp.status) {
-                let resumable = resp.status == 429 || resp.status >= 500;
-                return Err((
-                    resumable,
-                    CollectorError::Network {
-                        code: "tc_r2_upload_part_failed",
-                        message: format!(
-                            "R2 UploadPart {part_number} failed with HTTP {}: {}",
-                            resp.status,
-                            resp.body_text()
-                        ),
-                        hint: "retry `submit` to resume from completed parts".to_owned(),
-                    },
-                ));
-            }
-
-            let etag = resp.header("etag").map(str::to_owned).ok_or_else(|| {
-                (
-                    false,
-                    CollectorError::Network {
-                        code: "tc_r2_missing_etag",
-                        message: format!(
-                            "R2 UploadPart {part_number} succeeded without an ETag header"
-                        ),
-                        hint: "inspect R2 CORS/response headers".to_owned(),
-                    },
-                )
-            })?;
-
-            let mut guard = state_clone.lock().await;
-            guard
-                .completed_parts
-                .retain(|p| p.part_number != part_number);
-            guard.completed_parts.push(CompletedPartRecord {
-                part_number,
-                etag,
-                sha256: expected_sha,
-            });
-            guard.completed_parts.sort_by_key(|p| p.part_number);
-            write_atomic_private_json(&state_path_clone, &*guard).map_err(|e| (false, e))?;
-            Ok(())
-        });
+        join_set.spawn(upload_single_tier2b_part(
+            sem_clone,
+            transport_clone,
+            state_clone,
+            state_path_clone,
+            cfg_clone,
+            req,
+            part_number,
+            expected_sha,
+        ));
     }
 
     let mut first_failure: Option<(bool, CollectorError)> = None;
@@ -961,14 +896,7 @@ async fn upload_tier2b_multipart(
             }
             Err(join_err) => {
                 if first_failure.is_none() {
-                    first_failure = Some((
-                        false,
-                        CollectorError::Network {
-                            code: "upload_task_panicked",
-                            message: format!("multipart upload worker failed: {join_err}"),
-                            hint: "retry `submit`".to_owned(),
-                        },
-                    ));
+                    first_failure = Some((false, upload_task_panicked_err(join_err)));
                 }
             }
         }
@@ -1033,6 +961,114 @@ async fn upload_tier2b_multipart(
         upload_id: Some(resume_state.upload_id),
         resumed_parts: resumed_count,
     })
+}
+
+#[cold]
+fn upload_task_panicked_err(join_err: tokio::task::JoinError) -> CollectorError {
+    CollectorError::Network {
+        code: "upload_task_panicked",
+        message: format!("multipart upload worker failed: {join_err}"),
+        hint: "retry `submit`".to_owned(),
+    }
+}
+
+#[cold]
+fn tier2b_invalid_method_err(part_number: usize, method: &str) -> CollectorError {
+    CollectorError::Network {
+        code: "tc_tier2b_invalid_method",
+        message: format!("expected PUT for presigned UploadPart {part_number}, got `{method}`"),
+        hint: "inspect Trace Collective server upload init response".to_owned(),
+    }
+}
+
+#[cold]
+fn tier2b_invalid_part_number_err(part_number: usize, total_parts: usize) -> CollectorError {
+    CollectorError::Network {
+        code: "tc_tier2b_invalid_part_number",
+        message: format!(
+            "server returned out-of-range part_number {part_number} (total_parts = {total_parts})"
+        ),
+        hint: "inspect Trace Collective server upload init response".to_owned(),
+    }
+}
+
+#[cold]
+fn tier2b_forbidden_checksum_header_err(part_number: usize) -> CollectorError {
+    CollectorError::SafetyBlock {
+        code: "r2_upload_part_forbidden_checksum_header",
+        message: format!(
+            "refusing to send x-amz-checksum-sha256 on Tier 2b UploadPart {part_number} (triggers Cloudflare R2 501 NotImplemented)"
+        ),
+        hint: "Tier 2b UploadPart must sign x-amz-content-sha256 instead of x-amz-checksum-sha256"
+            .to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_single_tier2b_part(
+    sem: Arc<Semaphore>,
+    transport: Arc<dyn HttpTransport>,
+    shared_state: Arc<Mutex<UploadResumeState>>,
+    state_path: PathBuf,
+    cfg: TcUploadConfig,
+    req: HttpRequest,
+    part_number: usize,
+    expected_sha: String,
+) -> Result<(), (bool, CollectorError)> {
+    let _permit = sem.acquire_owned().await.map_err(|_| {
+        (
+            false,
+            CollectorError::Network {
+                code: "semaphore_closed",
+                message: "upload concurrency semaphore closed unexpectedly".to_owned(),
+                hint: "retry `submit`".to_owned(),
+            },
+        )
+    })?;
+
+    let resp = send_with_retries(&transport, req, &cfg)
+        .await
+        .map_err(|e| (true, e))?;
+
+    if !(200..300).contains(&resp.status) {
+        let resumable = resp.status == 429 || resp.status >= 500;
+        return Err((
+            resumable,
+            CollectorError::Network {
+                code: "tc_r2_upload_part_failed",
+                message: format!(
+                    "R2 UploadPart {part_number} failed with HTTP {}: {}",
+                    resp.status,
+                    resp.body_text()
+                ),
+                hint: "retry `submit` to resume from completed parts".to_owned(),
+            },
+        ));
+    }
+
+    let etag = resp.header("etag").map(str::to_owned).ok_or_else(|| {
+        (
+            false,
+            CollectorError::Network {
+                code: "tc_r2_missing_etag",
+                message: format!("R2 UploadPart {part_number} succeeded without an ETag header"),
+                hint: "inspect R2 CORS/response headers".to_owned(),
+            },
+        )
+    })?;
+
+    let mut guard = shared_state.lock().await;
+    guard
+        .completed_parts
+        .retain(|p| p.part_number != part_number);
+    guard.completed_parts.push(CompletedPartRecord {
+        part_number,
+        etag,
+        sha256: expected_sha,
+    });
+    guard.completed_parts.sort_by_key(|p| p.part_number);
+    write_atomic_private_json(&state_path, &*guard).map_err(|e| (false, e))?;
+    Ok(())
 }
 
 async fn abort_upload(

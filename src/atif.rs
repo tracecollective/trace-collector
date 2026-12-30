@@ -14,7 +14,9 @@ use crate::redactor::{FieldModification, RedactedTrace};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 
 /// Official ATIF v2.0 schema version string.
 pub const ATIF_SCHEMA_VERSION: &str = "ATIF-v2.0";
@@ -89,37 +91,54 @@ struct AtifFinalMetrics {
     total_steps: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CallId(usize);
+
+impl Serialize for CallId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("call-{}", self.0))
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct AtifStepRecord<'a> {
     #[serde(rename = "type")]
     record_type: &'static str,
     trajectory_id: &'a str,
-    step: AtifStep,
+    step: AtifStepRef<'a>,
 }
 
 #[derive(Debug, Serialize)]
-struct AtifStep {
+struct AtifStepRef<'a> {
     step_id: usize,
     source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<AtifModelMetadata>,
-    content: Vec<AtifContentPart>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    actions: Vec<AtifAction>,
+    model: Option<&'a AtifModelMetadata>,
+    content: &'a [AtifContentPart<'a>],
+    #[serde(skip_serializing_if = "<[AtifAction<'a>]>::is_empty")]
+    actions: &'a [AtifAction<'a>],
     #[serde(skip_serializing_if = "Option::is_none")]
+    stop_reason: Option<&'static str>,
+}
+
+struct AtifStepDraft {
+    source: &'static str,
+    model: Option<AtifModelMetadata>,
+    content_range: Range<usize>,
+    actions_range: Range<usize>,
     stop_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum AtifContentPart {
+enum AtifContentPart<'a> {
     Text {
-        text: String,
+        text: Cow<'a, str>,
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         modified_fields: BTreeMap<&'static str, AtifFieldMod>,
     },
     Action {
-        action_id: String,
+        action_id: CallId,
     },
 }
 
@@ -137,11 +156,11 @@ struct AtifRedactionInfo {
 }
 
 #[derive(Debug, Serialize)]
-struct AtifAction {
-    action_id: String,
+struct AtifAction<'a> {
+    action_id: CallId,
     #[serde(rename = "type")]
     action_type: &'static str,
-    name: String,
+    name: Cow<'a, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     errored: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -162,9 +181,9 @@ enum AtifOutputPart {
     },
 }
 
-pub(crate) struct ExtractedAction {
+pub(crate) struct ExtractedAction<'a> {
     source_call_id: Option<String>,
-    tool_name: String,
+    tool_name: Cow<'a, str>,
     arguments: Option<Value>,
     pub(crate) errored: Option<bool>,
 }
@@ -204,8 +223,10 @@ pub fn render_atif_v2_jsonl(
     envelope_id: &str,
 ) -> Result<String, CollectorError> {
     let trajectory_id = make_trajectory_id(envelope_id);
-    let mut steps: Vec<AtifStep> = Vec::with_capacity(trace.records.len());
-    let mut call_index: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut steps: Vec<AtifStepDraft> = Vec::with_capacity(trace.records.len());
+    let mut all_content_parts: Vec<AtifContentPart<'_>> = Vec::with_capacity(trace.records.len());
+    let mut all_actions: Vec<AtifAction<'_>> = Vec::new();
+    let mut call_index: HashMap<String, usize> = HashMap::new();
     let mut next_call_num = 1usize;
     let mut unlinked_tool_errors = 0usize;
     let mut unrecognized_stop_reasons = 0usize;
@@ -233,17 +254,14 @@ pub fn render_atif_v2_jsonl(
             let mut all_linked = true;
             for tr in &tool_results {
                 if let Some(cid) = tr.source_call_id.as_deref()
-                    && let Some(&(step_idx, act_idx)) = call_index.get(cid)
+                    && let Some(&act_idx) = call_index.get(cid)
                 {
                     let mut out_mods = BTreeMap::new();
                     let redactions = aggregate_visible_text_redactions(mods, &tr.text);
                     if !redactions.is_empty() {
                         out_mods.insert("text", AtifFieldMod { redactions });
                     }
-                    if let Some(action) = steps
-                        .get_mut(step_idx)
-                        .and_then(|s| s.actions.get_mut(act_idx))
-                    {
+                    if let Some(action) = all_actions.get_mut(act_idx) {
                         action.output.push(AtifOutputPart::Text {
                             text: tr.text.clone(),
                             modified_fields: out_mods,
@@ -274,8 +292,8 @@ pub fn render_atif_v2_jsonl(
         };
         let extracted_actions = extract_actions(rec);
 
-        let mut content_parts: Vec<AtifContentPart> = Vec::new();
-        let mut actions: Vec<AtifAction> = Vec::new();
+        let content_start = all_content_parts.len();
+        let actions_start = all_actions.len();
 
         if let Some(text) = preview_text {
             let mut text_mod_fields = BTreeMap::new();
@@ -283,13 +301,13 @@ pub fn render_atif_v2_jsonl(
             if !redactions.is_empty() {
                 text_mod_fields.insert("text", AtifFieldMod { redactions });
             }
-            content_parts.push(AtifContentPart::Text {
-                text,
+            all_content_parts.push(AtifContentPart::Text {
+                text: Cow::Owned(text),
                 modified_fields: text_mod_fields,
             });
         } else if extracted_actions.is_empty() {
-            content_parts.push(AtifContentPart::Text {
-                text: String::new(),
+            all_content_parts.push(AtifContentPart::Text {
+                text: Cow::Borrowed(""),
                 modified_fields: BTreeMap::new(),
             });
         }
@@ -301,27 +319,27 @@ pub fn render_atif_v2_jsonl(
             source
         };
 
-        let this_step_idx = steps.len();
         for act in extracted_actions {
-            let action_id = format!("call-{next_call_num}");
+            let action_id = CallId(next_call_num);
             next_call_num += 1;
             let canonical = build_canonical_overlay(&act.tool_name, act.arguments.as_ref());
             if let Some(src_cid) = act.source_call_id {
-                call_index.insert(src_cid, (this_step_idx, actions.len()));
+                call_index.insert(src_cid, all_actions.len());
             }
-            content_parts.push(AtifContentPart::Action {
-                action_id: action_id.clone(),
-            });
-            actions.push(AtifAction {
+            all_content_parts.push(AtifContentPart::Action { action_id });
+            all_actions.push(AtifAction {
                 action_id,
                 action_type: "tool",
                 name: act.tool_name,
                 errored: act.errored,
                 arguments: act.arguments,
                 canonical,
-                output: Vec::new(),
+                output: Default::default(),
             });
         }
+
+        let actions_range = actions_start..all_actions.len();
+        let content_range = content_start..all_content_parts.len();
 
         let stop_reason = if effective_source == "agent" {
             match stop_reason(rec) {
@@ -331,7 +349,7 @@ pub fn render_atif_v2_jsonl(
                     None
                 }
                 // A tool call implies the turn stopped for tools. Nothing implies success.
-                StopReason::Absent => (!actions.is_empty()).then_some("tools"),
+                StopReason::Absent => (!actions_range.is_empty()).then_some("tools"),
             }
         } else {
             None
@@ -343,19 +361,13 @@ pub fn render_atif_v2_jsonl(
             None
         };
 
-        steps.push(AtifStep {
-            step_id: this_step_idx + 1,
+        steps.push(AtifStepDraft {
             source: effective_source,
             model: step_model,
-            content: content_parts,
-            actions,
+            content_range,
+            actions_range,
             stop_reason,
         });
-    }
-
-    // Re-assign contiguous 1-based step_ids.
-    for (idx, step) in steps.iter_mut().enumerate() {
-        step.step_id = idx + 1;
     }
 
     let step_count = steps.len();
@@ -422,21 +434,31 @@ pub fn render_atif_v2_jsonl(
         },
     };
 
-    let mut out = String::new();
-    out.push_str(&serde_json::to_string(&meta_rec)?);
-    out.push('\n');
-    out.push_str(&serde_json::to_string(&traj_rec)?);
-    out.push('\n');
-    for step in steps {
+    let mut out: Vec<u8> = Vec::with_capacity(steps.len().saturating_mul(256).saturating_add(512));
+    serde_json::to_writer(&mut out, &meta_rec)?;
+    out.push(b'\n');
+    serde_json::to_writer(&mut out, &traj_rec)?;
+    out.push(b'\n');
+    for (idx, draft) in steps.iter().enumerate() {
         let step_rec = AtifStepRecord {
             record_type: "step",
             trajectory_id: &trajectory_id,
-            step,
+            step: AtifStepRef {
+                step_id: idx + 1,
+                source: draft.source,
+                model: draft.model.as_ref(),
+                content: all_content_parts
+                    .get(draft.content_range.clone())
+                    .unwrap_or(&[]),
+                actions: all_actions.get(draft.actions_range.clone()).unwrap_or(&[]),
+                stop_reason: draft.stop_reason,
+            },
         };
-        out.push_str(&serde_json::to_string(&step_rec)?);
-        out.push('\n');
+        serde_json::to_writer(&mut out, &step_rec)?;
+        out.push(b'\n');
     }
-    Ok(out)
+    Ok(String::from_utf8(out)
+        .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned()))
 }
 
 const MAX_MODEL_NAME_LEN: usize = 128;
@@ -970,7 +992,7 @@ fn extract_block_text(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-pub(crate) fn extract_actions(rec: &Value) -> Vec<ExtractedAction> {
+pub(crate) fn extract_actions(rec: &Value) -> Vec<ExtractedAction<'_>> {
     let mut actions = Vec::new();
     for (name_ptr, arg_ptr, id_ptr) in [
         ("/payload/name", "/payload/arguments", "/payload/call_id"),
@@ -991,7 +1013,7 @@ pub(crate) fn extract_actions(rec: &Value) -> Vec<ExtractedAction> {
                 .map(str::to_owned);
             actions.push(ExtractedAction {
                 source_call_id,
-                tool_name: name.to_owned(),
+                tool_name: Cow::Borrowed(name),
                 arguments: args,
                 errored: None,
             });
@@ -1019,7 +1041,7 @@ pub(crate) fn extract_actions(rec: &Value) -> Vec<ExtractedAction> {
                     let source_call_id = extract_tool_call_id(item);
                     actions.push(ExtractedAction {
                         source_call_id,
-                        tool_name: name.to_owned(),
+                        tool_name: Cow::Borrowed(name),
                         arguments: args,
                         errored: tool_block_errored(item),
                     });
@@ -1043,14 +1065,14 @@ pub(crate) fn extract_actions(rec: &Value) -> Vec<ExtractedAction> {
     actions
 }
 
-fn extract_tool_calls_actions(val: &Value, actions: &mut Vec<ExtractedAction>) {
+fn extract_tool_calls_actions<'a>(val: &'a Value, actions: &mut Vec<ExtractedAction<'a>>) {
     match val {
         Value::Array(items) => {
             for item in items {
                 if let Some(name) = extract_tool_call_name(item) {
                     actions.push(ExtractedAction {
                         source_call_id: extract_tool_call_id(item),
-                        tool_name: name.to_owned(),
+                        tool_name: Cow::Borrowed(name),
                         arguments: extract_tool_call_args(item),
                         errored: None,
                     });
@@ -1062,12 +1084,14 @@ fn extract_tool_calls_actions(val: &Value, actions: &mut Vec<ExtractedAction>) {
             if trimmed.starts_with('[')
                 && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed)
             {
-                for item in &items {
-                    if let Some(name) = extract_tool_call_name(item) {
+                for mut item in items {
+                    let source_call_id = extract_tool_call_id(&item);
+                    let arguments = extract_tool_call_args(&item);
+                    if let Some(name) = take_tool_call_name(&mut item) {
                         actions.push(ExtractedAction {
-                            source_call_id: extract_tool_call_id(item),
-                            tool_name: name.to_owned(),
-                            arguments: extract_tool_call_args(item),
+                            source_call_id,
+                            tool_name: Cow::Owned(name),
+                            arguments,
                             errored: None,
                         });
                     }
@@ -1076,6 +1100,26 @@ fn extract_tool_calls_actions(val: &Value, actions: &mut Vec<ExtractedAction>) {
         }
         _ => {}
     }
+}
+
+fn take_tool_call_name(item: &mut Value) -> Option<String> {
+    let Value::Object(map) = item else {
+        return None;
+    };
+    if let Some(Value::Object(func)) = map.get_mut("function")
+        && let Some(Value::String(s)) = func.get_mut("name")
+        && !s.is_empty()
+    {
+        return Some(std::mem::take(s));
+    }
+    for key in ["name", "tool_name", "tool"] {
+        if let Some(Value::String(s)) = map.get_mut(key)
+            && !s.is_empty()
+        {
+            return Some(std::mem::take(s));
+        }
+    }
+    None
 }
 
 fn extract_tool_call_id(item: &Value) -> Option<String> {

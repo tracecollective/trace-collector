@@ -1801,4 +1801,115 @@ mod tests {
             );
         }
     }
+
+    fn synth_sensitive_fragment(kind: u8, salt: u32) -> String {
+        let n1 = (salt % 899) + 100;
+        let n2 = ((salt / 7) % 89) + 10;
+        let n3 = ((salt / 13) % 8999) + 1000;
+        let octet_a = ((salt % 200) + 11) as u8;
+        let octet_b = (((salt / 3) % 200) + 11) as u8;
+        match kind % 16 {
+            0 => format!("user{n1}@example.org"),
+            1 => format!("198.51.{octet_a}.{octet_b}"),
+            2 => format!("2001:db8::{n1:x}:{n3:x}"),
+            3 => format!("/Users/dev_{n1}/src/app.rs"),
+            4 => format!(r"C:\Users\dev_{n1}\docs\notes.txt"),
+            5 => format!("dev_{n1}@prod-host-{n2}"),
+            6 => format!("api_key=synthval{n1}{n3}abcdef"),
+            7 => format!("https://acct{n2}:pass{n3}@db.example.com/app"),
+            8 => format!("curl -u acct{n2}:pass{n3} https://api.example.com"),
+            9 => format!("Bearer tok_{n1}{n3}_synthetic_token"),
+            10 => format!("Authorization: Basic dXNlcjpwYXNz{n1:04x}"),
+            11 => format!("{}_{n1}{n3}abcdefghijklmnop", "ghp"),
+            12 => format!("postgres://db{n2}.internal:5432/app"),
+            13 => format!("{n1}-{n2}-{n3}"),
+            14 => format!("({n1}) 555-{n3}"),
+            _ => {
+                let raw = format!("{}-synth{n1}{n3}zzzzzz", "sk-ant");
+                let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
+                format!("cfg={encoded}")
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(192))]
+
+        #[test]
+        fn prop_scan_triggers_avx2_and_scalar_agree_on_arbitrary_bytes(
+            bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=260),
+        ) {
+            let scalar = scan_triggers_scalar(&bytes);
+            let dispatched = scan_triggers(&bytes);
+            proptest::prop_assert_eq!(dispatched, scalar);
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 availability verified immediately above.
+                let avx = unsafe { scan_triggers_avx2(&bytes) };
+                proptest::prop_assert_eq!(avx, scalar);
+            }
+        }
+
+        #[test]
+        fn prop_needs_regex_scan_has_zero_false_negatives_on_arbitrary_unicode(
+            text in "[a-zA-Z0-9@:=\\-_/.~+ \\t\\n\\\\()٠١٢٣٤٥٦٧٨٩\u{212A}\u{00A0}\u{1F600}]{0,140}",
+        ) {
+            let reference = rule_spans_ungated_reference(&text);
+            let trig = scan_triggers(text.as_bytes());
+            if !reference.is_empty() {
+                proptest::prop_assert!(
+                    trig.needs_regex_scan(text.len()),
+                    "needs_regex_scan falsely skipped input with spans: {text:?} -> {reference:?}"
+                );
+            }
+            let expected_secrets: Vec<Span> = reference
+                .iter()
+                .filter(|s| s.label.is_secret())
+                .cloned()
+                .collect();
+            if !expected_secrets.is_empty() {
+                proptest::prop_assert!(
+                    trig.needs_secret_regex_scan(text.len()),
+                    "needs_secret_regex_scan falsely skipped secret input: {text:?}"
+                );
+            }
+            proptest::prop_assert_eq!(rule_spans(&text), reference);
+            proptest::prop_assert_eq!(secret_rule_spans(&text), expected_secrets);
+        }
+
+        #[test]
+        fn prop_needs_regex_scan_never_skips_synthetic_payloads_in_arbitrary_context(
+            prefix in "[a-zA-Z0-9 \\n\\t\\u{00E9}\\u{4E2D}\\u{1F680}]{0,40}",
+            kind in 0u8..16u8,
+            salt in proptest::prelude::any::<u32>(),
+            suffix in "[a-zA-Z0-9 \\n\\t.,;:\\u{00E9}\\u{4E2D}\\u{1F680}]{0,40}",
+        ) {
+            let frag = synth_sensitive_fragment(kind, salt);
+            let text = format!("{prefix} {frag} {suffix}");
+            let reference = rule_spans_ungated_reference(&text);
+            let trig = scan_triggers(text.as_bytes());
+
+            proptest::prop_assert!(
+                !reference.is_empty(),
+                "synthetic fragment kind={kind} produced no reference spans in {text:?}"
+            );
+            proptest::prop_assert!(
+                trig.needs_regex_scan(text.len()),
+                "needs_regex_scan falsely skipped synthetic payload kind={kind}: {text:?}"
+            );
+            let expected_secrets: Vec<Span> = reference
+                .iter()
+                .filter(|s| s.label.is_secret())
+                .cloned()
+                .collect();
+            if !expected_secrets.is_empty() {
+                proptest::prop_assert!(
+                    trig.needs_secret_regex_scan(text.len()),
+                    "needs_secret_regex_scan falsely skipped secret kind={kind}: {text:?}"
+                );
+            }
+            proptest::prop_assert_eq!(rule_spans(&text), reference);
+            proptest::prop_assert_eq!(secret_rule_spans(&text), expected_secrets);
+        }
+    }
 }

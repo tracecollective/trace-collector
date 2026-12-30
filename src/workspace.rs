@@ -996,25 +996,14 @@ impl Workspace {
             }
 
             if rec.status == SessionStatus::Rejected {
-                return Err(CollectorError::SafetyBlock {
-                    code: "archive_rejected_in_workspace",
-                    message: format!(
-                        "delivery blocked: archive `{archive_sha256}` matches rejected workspace session `{}`",
-                        rec.session_id
-                    ),
-                    hint: "rejected sessions are permanently blocked from submission and dry-run delivery".to_owned(),
-                });
+                return Err(archive_rejected_in_workspace_err(
+                    archive_sha256,
+                    &rec.session_id,
+                ));
             }
 
             if rec.gitleaks_held {
-                return Err(CollectorError::SafetyBlock {
-                    code: "mandatory_gitleaks_hold_active",
-                    message: format!(
-                        "delivery blocked: archive `{archive_sha256}` has an active mandatory Gitleaks hold in session `{}` (cannot be overridden)",
-                        rec.session_id
-                    ),
-                    hint: "redact the flagged secret and re-prepare a clean archive".to_owned(),
-                });
+                return Err(mandatory_gitleaks_hold_err(archive_sha256, &rec.session_id));
             }
 
             if rec.approved_archive_sha256.as_deref() == Some(archive_sha256)
@@ -1025,25 +1014,7 @@ impl Workspace {
             }
 
             if rec.status == SessionStatus::Held {
-                let reasons = if rec.hold_reasons.is_empty() {
-                    "human review required".to_owned()
-                } else {
-                    rec.hold_reasons.join("; ")
-                };
-                return Err(CollectorError::SafetyBlock {
-                    code: "archive_held_for_review",
-                    message: format!(
-                        "delivery blocked: archive `{archive_sha256}` is held for human review in session `{}` ({reasons})",
-                        rec.session_id
-                    ),
-                    hint: format!(
-                        "inspect with `trace-collector review {} --workspace {}` and explicitly approve this exact archive with `trace-collector workspace approve {} --archive-sha256 {archive_sha256} --workspace {}`",
-                        rec.session_id,
-                        self.root.display(),
-                        rec.session_id,
-                        self.root.display()
-                    ),
-                });
+                return Err(archive_held_for_review_err(archive_sha256, rec, &self.root));
             }
         }
 
@@ -1193,6 +1164,7 @@ impl Workspace {
 
         let state = self.load()?;
         let mut matches = Vec::new();
+        let mut matched_buf = String::new();
 
         for (sid, record) in &state.sessions {
             if record.status == SessionStatus::Rejected {
@@ -1210,12 +1182,14 @@ impl Workspace {
             for (line_idx, line) in text.lines().enumerate() {
                 if let Some(m) = compiled.find(line) {
                     let excerpt = build_excerpt(line, m.start(), m.end());
+                    matched_buf.clear();
+                    matched_buf.push_str(m.as_str());
                     matches.push(GrepMatch {
                         session_id: sid.clone(),
                         status: record.status,
                         record_index: line_idx,
                         line: line_idx + 1,
-                        matched: m.as_str().to_owned(),
+                        matched: matched_buf.clone(),
                         excerpt,
                     });
                 }
@@ -1453,6 +1427,56 @@ fn slugify_or(raw: &str, fallback: &str) -> String {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     crate::fs_util::sha256_hex(bytes)
+}
+
+#[cold]
+fn archive_rejected_in_workspace_err(archive_sha256: &str, session_id: &str) -> CollectorError {
+    CollectorError::SafetyBlock {
+        code: "archive_rejected_in_workspace",
+        message: format!(
+            "delivery blocked: archive `{archive_sha256}` matches rejected workspace session `{session_id}`"
+        ),
+        hint: "rejected sessions are permanently blocked from submission and dry-run delivery"
+            .to_owned(),
+    }
+}
+
+#[cold]
+fn mandatory_gitleaks_hold_err(archive_sha256: &str, session_id: &str) -> CollectorError {
+    CollectorError::SafetyBlock {
+        code: "mandatory_gitleaks_hold_active",
+        message: format!(
+            "delivery blocked: archive `{archive_sha256}` has an active mandatory Gitleaks hold in session `{session_id}` (cannot be overridden)"
+        ),
+        hint: "redact the flagged secret and re-prepare a clean archive".to_owned(),
+    }
+}
+
+#[cold]
+fn archive_held_for_review_err(
+    archive_sha256: &str,
+    rec: &SessionRecord,
+    workspace_root: &Path,
+) -> CollectorError {
+    let reasons = if rec.hold_reasons.is_empty() {
+        "human review required".to_owned()
+    } else {
+        rec.hold_reasons.join("; ")
+    };
+    CollectorError::SafetyBlock {
+        code: "archive_held_for_review",
+        message: format!(
+            "delivery blocked: archive `{archive_sha256}` is held for human review in session `{}` ({reasons})",
+            rec.session_id
+        ),
+        hint: format!(
+            "inspect with `trace-collector review {} --workspace {}` and explicitly approve this exact archive with `trace-collector workspace approve {} --archive-sha256 {archive_sha256} --workspace {}`",
+            rec.session_id,
+            workspace_root.display(),
+            rec.session_id,
+            workspace_root.display()
+        ),
+    }
 }
 
 fn now_iso8601_utc() -> String {

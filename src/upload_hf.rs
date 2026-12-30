@@ -25,6 +25,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -626,6 +627,37 @@ fn render_member_for_hf(
         message: format!("member `{}` is not valid UTF-8: {e}", member.path),
         hint: "re-run `prepare` to produce UTF-8 JSONL".to_owned(),
     })?;
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum BorrowedContent<'a> {
+        Val(&'a Value),
+        Str(&'a str),
+    }
+
+    #[derive(Serialize)]
+    struct PiInnerMessage<'a> {
+        content: BorrowedContent<'a>,
+        role: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct PiDerivativeRow<'a> {
+        id: &'a str,
+        message: PiInnerMessage<'a>,
+        #[serde(rename = "type")]
+        record_type: &'static str,
+    }
+
+    #[derive(Serialize)]
+    struct GenericDerivativeRow<'a> {
+        content: BorrowedContent<'a>,
+        id: &'a str,
+        role: &'a str,
+        #[serde(rename = "type")]
+        record_type: &'static str,
+    }
+
+    let mut id_buf = String::with_capacity(12);
     for (idx, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
         let raw_val: Value = serde_json::from_str(line)?;
         let role = raw_val
@@ -640,34 +672,29 @@ fn render_member_for_hf(
             .unwrap_or("assistant");
         let content = raw_val
             .get("content")
-            .cloned()
-            .or_else(|| raw_val.get("text").cloned())
-            .or_else(|| {
-                raw_val
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .cloned()
-            })
-            .unwrap_or_else(|| Value::String(line.to_owned()));
+            .or_else(|| raw_val.get("text"))
+            .or_else(|| raw_val.get("message").and_then(|m| m.get("content")))
+            .map_or(BorrowedContent::Str(line), BorrowedContent::Val);
 
-        let msg_row = if use_pi {
-            json!({
-                "type": "message",
-                "id": format!("m{:04}", idx + 1),
-                "message": {
-                    "role": role,
-                    "content": content,
-                }
-            })
+        id_buf.clear();
+        let _ = write!(id_buf, "m{:04}", idx + 1);
+
+        if use_pi {
+            let msg_row = PiDerivativeRow {
+                id: &id_buf,
+                message: PiInnerMessage { content, role },
+                record_type: "message",
+            };
+            serde_json::to_writer(&mut out, &msg_row)?;
         } else {
-            json!({
-                "type": "message",
-                "id": format!("m{:04}", idx + 1),
-                "role": role,
-                "content": content,
-            })
-        };
-        serde_json::to_writer(&mut out, &msg_row)?;
+            let msg_row = GenericDerivativeRow {
+                content,
+                id: &id_buf,
+                role,
+                record_type: "message",
+            };
+            serde_json::to_writer(&mut out, &msg_row)?;
+        }
         out.push(b'\n');
     }
 
