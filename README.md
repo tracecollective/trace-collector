@@ -64,6 +64,9 @@ trace-collector prepare \
   --out ./prepared \
   --atif --json
 
+# Optional: triage scrubbed ATIF spans offline for tool friction (never prints raw trace text)
+trace-collector triage ./prepared/<id>.atif.jsonl --json
+
 # 5. Review masked-by-default before sharing
 trace-collector review ./prepared
 
@@ -92,6 +95,7 @@ Run `trace-collector doctor --json` to verify both `gitleaks` and the offline mo
 - **Folder-scoped discovery & provenance:** Strictly enforces `--allow-root` and `.gitignore`/`.tcignore` (best-effort provenance via `ignore`) across Claude Code, Codex, Pi, Hermes SQLite, Antigravity, and OpenCode SQLite sessions.
 - **Outcome signals (`discover --signals`):** Opt-in facts per session: origin (`main`, `subagent`, or `automatic_review` for approval checks the harness ran itself), user turns, tool calls, tool errors and the last stop reason. It reads every record of the allowed sessions and prints counts and fixed labels, never text. Harnesses that record no tool status show `unknown`, not zero errors. A stop reason describes how a turn ended, not whether the task succeeded.
 - **Stateless zero-DB search (`search`):** Fast, parallel, read-only session search across all supported harnesses with literal/regex queries and structured filters (`--coding-only`, `--has-tool-errors`, `--ended-on-tool-error`, `--stop-reason`, `--since`, `--until`, `--min-user-turns`). Enforces `--allow-root` fail-closed across every record, skips opaque ciphertext blocks, requires no background daemon or persistent index database, and prints only session metadata, hit counts, and record offsets — never raw trace excerpts.
+- **Offline span-level friction triage (`triage`):** Fast local CPU triage over `.atif.jsonl` (or span JSONL) trajectories that flags obvious CLI/tool failures with deterministic rules, scores remaining spans with a built-in structural classifier (or optional custom `--model <weights.json>`), and escalates uncertain spans for follow-up review or downstream LLM analysis. Prints only labels, counts, and step references — never raw trace text.
 - **Offline CPU redaction (`eg2cpu` INT8-G64):** Native in-process `nekomimi-llc/egemma-pii-secrets` inference (supports both flat and upstream `hf download` `encoder/`+`tokenizer/` directory layouts) with optional memory-mapped `FastTokenizer` (`tokenizer.eg2tok`) + linear-time deterministic rules (including recursive Base64 inner scanning, nested JSON-in-string redaction, per-session ID pseudonymization, and repeated-string deduplication).
 - **Mandatory fail-closed Gitleaks (+ optional `standard` TruffleHog):** Scans final uncompressed outbound bytes (`data/*`, `envelope.json`, `manifest-sha256.txt`, `.atif.jsonl`) with `--ignore-gitleaks-allow`, scrubbed `GITLEAKS_CONFIG*` env vars, and strict JSON report validation. Failed or blocked runs delete all temporary artifacts.
 - **Archive-bound review holds & rejections:** Ignored-file holds and per-user rejections bind to the exact `.tc.tar.zst` SHA-256 revision and fail closed on both `submit` and `submit --dry-run` across workspaces until explicitly approved (`workspace approve --archive-sha256 <sha>`). Mandatory Gitleaks holds can never be overridden.

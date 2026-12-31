@@ -1,15 +1,15 @@
-//! Sub-millisecond 2-tier local CPU friction-span triage engine for ATIF v2.0 traces.
+//! Fast 2-tier local CPU friction-span triage engine for ATIF v2.0 traces.
 //!
 //! Architecture:
-//! - **Tier 0** (`run_tier0`): deterministic sub-5µs structural rules for unambiguous
+//! - **Tier 0** (`run_tier0`): deterministic structural rules for unambiguous
 //!   CLI/OS failures (`T0_SYMXRAY_FAIL`, `T0_NONSEARCH_NONZERO`, `T0_HARD_SHELL_ERR`).
 //! - **Tier 1** (`LocalSpanTriageModel`): 52 repo-agnostic structural & causal-history
 //!   features plus optional sparse (1,2)-gram TF-IDF, compiled into a contiguous
-//!   linear + softmax fast-path kernel with exact floating-point parity against
-//!   scikit-learn `LogisticRegression`.
-//! - **FrictionRiskGuard**: asymmetric abstention policy (`tau_none = min(0.995, tau + 0.08)`
+//!   linear + softmax kernel with floating-point parity against scikit-learn
+//!   `LogisticRegression`.
+//! - **Asymmetric clean-span guard**: abstention policy (`tau_none = min(0.995, tau + 0.08)`
 //!   by default) that requires higher confidence to locally accept `"none"` than to flag
-//!   friction, escalating ambiguous or high-risk spans to LLM TracePress.
+//!   friction, escalating ambiguous or high-risk spans for downstream review or LLM analysis.
 
 use crate::error::CollectorError;
 use regex::Regex;
@@ -26,10 +26,10 @@ pub const TRIAGE_REPORT_SCHEMA: &str = "span-triage/v1";
 /// Schema identifier for serialized Tier-1 model weights (`--model`).
 pub const TRIAGE_MODEL_SCHEMA: &str = "span-triage-model/v1";
 
-/// Default confidence threshold for local Tier-1 decisions (balanced sweet spot).
+/// Default confidence threshold for local Tier-1 decisions.
 pub const DEFAULT_TAU: f64 = 0.85;
 
-/// Default FrictionRiskGuard margin added to `tau` when accepting `"none"`.
+/// Default asymmetric margin added to `tau` when locally accepting `"none"`.
 pub const DEFAULT_RISK_GUARD_DELTA: f64 = 0.08;
 
 /// Maximum cap for auto-computed `tau_none`.
@@ -671,7 +671,7 @@ impl TriagePolicy {
         {
             return Err(CollectorError::InvalidInput {
                 message: format!("invalid --tau-none `{tn}`: expected a finite value in [0.0, 1.05]"),
-                hint: "omit --tau-none for automatic FrictionRiskGuard (+0.08), or pass e.g. --tau-none 0.93".to_owned(),
+                hint: "omit --tau-none to use the default clean-span margin (+0.08), or pass e.g. --tau-none 0.93".to_owned(),
             });
         }
         Ok(Self {
@@ -695,7 +695,7 @@ impl TriagePolicy {
 /// Outcome of triaging a single span.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpanTriageOutcome {
-    /// Assigned friction label, or `None` when escalated to LLM TracePress.
+    /// Assigned friction label, or `None` when escalated for downstream review.
     pub label: Option<String>,
     /// Highest-probability candidate label (even when escalated).
     pub top_candidate: String,
@@ -846,7 +846,7 @@ impl LocalSpanTriageModel {
     /// Uses the exact same 52-feature compiled fast-path kernel with clean domain-prior
     /// structural weights so `trace-collector triage` works out of the box with zero
     /// external weight files and zero private data. Pass `--model <path>` to load
-    /// custom trained `Struct+TFIDF-LR` weights.
+    /// custom trained `span-triage-model/v1` weights.
     #[must_use]
     pub fn default_builtin() -> Self {
         // Feature indices (matching STRUCTURAL_FEATURE_NAMES):
@@ -1449,7 +1449,7 @@ pub struct SpanTriageEntry {
     pub tier: String,
 }
 
-/// Compact escalation record for spans routed to LLM TracePress.
+/// Compact escalation record for spans routed to downstream review or LLM analysis.
 #[derive(Debug, Clone, Serialize)]
 pub struct EscalationEntry {
     pub traj_id: String,

@@ -117,11 +117,11 @@ pub enum Command {
     /// Stateless, zero-DB, privacy-first search across allowed sessions (prints metadata, counts, and signals — never raw trace text).
     Search(Box<SearchArgs>),
 
-    /// Sub-millisecond span-level friction triage on ATIF/JSONL trajectories (for session-level metadata signals, use `discover --signals`).
+    /// Offline span-level friction triage on ATIF/JSONL trajectories (use `discover --signals` for session-level metadata).
     #[command(
-        about = "Sub-millisecond span-level friction triage on ATIF/JSONL trajectories (for session-level metadata signals, use `discover --signals`).",
-        long_about = "Sub-millisecond span-level friction triage on ATIF/JSONL trajectories (for session-level metadata signals, use `discover --signals`).\n\n\
-                      Runs Tier-0 deterministic CLI/OS failure rules + Tier-1 fast-path structural/TF-IDF classification + FrictionRiskGuard abstention to emit per-span friction labels and a compact LLM TracePress escalation list — without printing raw trace text."
+        about = "Offline span-level friction triage on ATIF/JSONL trajectories (use `discover --signals` for session-level metadata).",
+        long_about = "Offline span-level friction triage on ATIF/JSONL trajectories (use `discover --signals` for session-level metadata).\n\n\
+                      Combines deterministic CLI/OS failure rules (Tier 0) with a lightweight local classifier (Tier 1) and an asymmetric clean-span confidence guard (requiring higher confidence to mark a span clean than to flag friction). Emits per-span friction labels and a compact list of uncertain spans for follow-up review or downstream LLM analysis — without printing raw trace text."
     )]
     Triage(Box<TriageArgs>),
 
@@ -312,15 +312,15 @@ pub struct TriageArgs {
     #[arg(long = "input", value_name = "FILE")]
     pub input_flag: Option<PathBuf>,
 
-    /// Optional compiled Tier-1 model weights JSON (`span-triage-model/v1`). Uses the built-in calibrated structural model when omitted.
+    /// Optional Tier-1 model weights JSON (`span-triage-model/v1`). Uses the built-in structural model when omitted.
     #[arg(long)]
     pub model: Option<PathBuf>,
 
-    /// Local confidence threshold for flagging friction (default: 0.85 balanced sweet spot).
+    /// Confidence threshold for accepting a local friction label (0.0..=1.0, default: 0.85).
     #[arg(long, default_value_t = DEFAULT_TAU)]
     pub tau: f64,
 
-    /// Explicit FrictionRiskGuard threshold for locally accepting `none` (default: min(0.995, tau + 0.08)).
+    /// Confidence threshold for locally marking a span clean (`none`); defaults to min(0.995, tau + 0.08) so uncertain spans escalate instead of being silently dropped.
     #[arg(long)]
     pub tau_none: Option<f64>,
 
